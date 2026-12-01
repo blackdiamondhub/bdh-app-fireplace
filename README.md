@@ -13,7 +13,7 @@ crystals media is remembered per fireplace in the browser.
 
 "Save preset" stores the current flame height, orange/yellow levels, ember bed and top light
 (never the heater, eco or boost) under a name, up to 8 per folder. Presets live on the hub, so
-every screen sees them and any fireplace can use them. Owners (owner mode, or hub admins) save
+every screen sees them and any fireplace can use them. Admins (signed in on the hub, or hub staff) save
 house presets. Guests see the house presets but can't change them; they save into a separate
 guest folder, and guest presets are deleted 14 days after they were last saved.
 
@@ -70,8 +70,8 @@ fireplaces shows a friendly empty state.
 ## Assistant tools
 
 The hub's assistant (voice/chat, bdh-sdk 0.46+ `tools` / `run_tool`) can use the fireplaces the
-way the page can. Every tool is offered in every mode (guest, dashboard and owner), like the
-page; only `save_preset` differs, as on the page: owners save house presets, everyone else saves
+way the page can. Every tool is offered to both roles (guest and admin), like the
+page; only `save_preset` differs, as on the page: admins save house presets, everyone else saves
 guest presets that go after 14 days. Each action tool takes an optional `fireplace` (an enum of
 the fireplace names; left out when the account has a single fireplace). Without it, `get_status`
 and turning off cover every fireplace, and the other tools ask "Which fireplace: A or B?".
