@@ -495,7 +495,7 @@ class LookTests(Fresh, SimpleTestCase):
         self.assertEqual([(s["name"], s["mine"]) for s in saved], [("Cozy", False), ("Ours", True)])
         self.assertEqual(saved[1]["expires"], int(service.wall()) + service.GUEST_LOOK_DAYS * 86400)
         self.assertEqual(len(self.broker.state[("fireplace", service.GUEST_LOOKS_KEY)]), 1)
-        self.assertEqual([s["name"] for s in service.looks()], ["Cozy"])  # owners don't see them
+        self.assertEqual([s["name"] for s in service.looks()], ["Cozy"])  # admins don't see them
         self.assertEqual(service.state(guest=True)["looks"], saved)
         self.assertTrue(service.state(guest=True)["guest"])
         with self.assertRaises(service.Invalid):
@@ -503,7 +503,7 @@ class LookTests(Fresh, SimpleTestCase):
         with self.assertRaises(service.NotFound):
             service.delete_look(house["id"], guest=True)  # guests can't delete house presets
         with self.assertRaises(service.NotFound):
-            service.delete_look(saved[1]["id"])  # nor owners guest ones (they expire)
+            service.delete_look(saved[1]["id"])  # nor admins guest ones (they expire)
         self.assertEqual(self.apply("Ours", self.den)[0], ("set_power", True))  # any screen can use them
         self.assertEqual(service.delete_look(saved[1]["id"], guest=True), service.looks(True)[:1])
 
@@ -663,7 +663,7 @@ class ViewTests(Fresh, TestCase):
         self.assertEqual(post({"op": "delete", "look": look["id"]}).json(), {"looks": []})
         self.assertEqual(self.client_.get(url).status_code, 405)
 
-    def test_owners_save_house_presets_and_everyone_else_guest_ones(self):
+    def test_admins_save_house_presets_and_everyone_else_guest_ones(self):
         service.state()
         url = reverse("fireplace_looks")
         post = lambda body: self.client_.post(url, json.dumps(body), content_type="application/json")
@@ -682,7 +682,9 @@ class ViewTests(Fresh, TestCase):
         staff, plain = NS(is_staff=True), NS(is_staff=False)
         self.assertTrue(_is_guest(NS()))  # no identity at all
         self.assertTrue(_is_guest(NS(bdh_mode="guest", user=plain)))
-        self.assertFalse(_is_guest(NS(bdh_mode="owner", user=plain)))
+        self.assertFalse(_is_guest(NS(bdh_mode="admin", user=plain)))
+        self.assertFalse(_is_guest(NS(bdh_mode="owner", user=plain)))  # a hub before SDK 0.57
+        self.assertTrue(_is_guest(NS(bdh_mode="dashboard", user=plain)))
         self.assertFalse(_is_guest(NS(bdh_mode="guest", user=staff)))
 
 
@@ -968,20 +970,21 @@ class AssistantTests(Fresh, TestCase):
         self.assertEqual(self.ok("save_preset", {"fireplace": "Living Room", "name": "Cozy"}),
                          "Saved the look of the Living Room fireplace as the Cozy preset for 14 days.")
         self.assertEqual(assistant.run_tool("save_preset", {"fireplace": "Living Room", "name": "House"},
-                                            mode="owner"),
+                                            mode="admin"),
                          "Saved the look of the Living Room fireplace as the House preset.")
         self.assertEqual([(s["name"], "expires" in s) for s in service.looks(True)], [("House", False), ("Cozy", True)])
 
         def presets(mode):
             tool = next(t for t in assistant.tools(mode=mode) if t.id == "apply_preset")
             return tool.params["properties"]["preset"]["enum"][4:]
-        # Guests (and the dashboard) see their presets too; owners only the house's, as on the page.
-        self.assertEqual((presets("guest"), presets("dashboard"), presets("owner")),
-                         (["House", "Cozy"], ["House", "Cozy"], ["House"]))
+        # Guests see their presets too; admins only the house's, as on the page.
+        # ("dashboard" and "owner": what hubs before SDK 0.57 called the roles.)
+        self.assertEqual((presets("guest"), presets("dashboard"), presets("admin"), presets("owner")),
+                         (["House", "Cozy"], ["House", "Cozy"], ["House"], ["House"]))
         self.assertIn("14 days", next(t for t in assistant.tools(mode="guest") if t.id == "save_preset").description)
-        self.assertIn("house preset", next(t for t in assistant.tools(mode="owner") if t.id == "save_preset").description)
+        self.assertIn("house preset", next(t for t in assistant.tools(mode="admin") if t.id == "save_preset").description)
         with self.assertRaisesRegex(assistant.ToolError, "no preset called 'Cozy'"):
-            assistant.run_tool("apply_preset", {"fireplace": "Den", "preset": "Cozy"}, mode="owner")
+            assistant.run_tool("apply_preset", {"fireplace": "Den", "preset": "Cozy"}, mode="admin")
         self.assertEqual(self.ok("apply_preset", {"fireplace": "Den", "preset": "Cozy"}),
                          "The Den fireplace is showing the Cozy preset.")
         self.assertEqual(self.den.calls[0], ("set_power", True))

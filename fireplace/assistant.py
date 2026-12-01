@@ -1,7 +1,7 @@
 """Assistant tools: what the hub's voice/chat assistant can ask or do here.
 
-They mirror the page, which every mode can use: power, heat, flames, ember bed,
-top light and presets. Only saving differs by mode, as on the page: owners save
+They mirror the page, which both roles can use: power, heat, flames, ember bed,
+top light and presets. Only saving differs by role, as on the page: admins save
 house presets, everyone else saves guest presets (kept GUEST_LOOK_DAYS days).
 Answers are short sentences the assistant can read out.
 """
@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 
 from bdh_sdk import ALL_MODES
-from bdh_sdk.plugins import OWNER
+from bdh_sdk.plugins import ADMIN, normalize_mode
 from bdh_sdk.tools import MAX_ENUM, Tool, ToolError
 
 from . import cloud, service
@@ -47,8 +47,8 @@ FAVOURITE_NAMES = dict(service.FAVOURITES)
 
 
 def _is_guest(mode) -> bool:
-    """Like the page: anything but owner mode (or no mode at all) is a guest."""
-    return mode != OWNER
+    """Like the page: anything but an admin (or no mode at all) is a guest."""
+    return normalize_mode(mode) != ADMIN
 
 
 # ── tool list ──
