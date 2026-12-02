@@ -1,7 +1,7 @@
 import json
 import logging
 
-from bdh_sdk.plugins import ADMIN, normalize_mode
+from bdh_sdk.plugins import ADMIN
 from django.http import JsonResponse
 from django.shortcuts import render
 from django.views.decorators.http import require_GET, require_POST
@@ -26,7 +26,7 @@ def _is_guest(request):
     """Admins (signed in on the hub, or staff here) manage the house presets; everyone else is a guest.
     No identity (a request that skipped the hub) counts as a guest."""
     user = getattr(request, "user", None)
-    return normalize_mode(getattr(request, "bdh_mode", "guest")) != ADMIN and not getattr(user, "is_staff", False)
+    return getattr(request, "bdh_mode", "guest") != ADMIN and not getattr(user, "is_staff", False)
 
 
 @require_GET

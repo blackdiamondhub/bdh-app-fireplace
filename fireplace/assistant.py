@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 
 from bdh_sdk import ALL_MODES
-from bdh_sdk.plugins import ADMIN, normalize_mode
+from bdh_sdk.plugins import ADMIN
 from bdh_sdk.tools import MAX_ENUM, Tool, ToolError
 
 from . import cloud, service
@@ -48,7 +48,7 @@ FAVOURITE_NAMES = dict(service.FAVOURITES)
 
 def _is_guest(mode) -> bool:
     """Like the page: anything but an admin (or no mode at all) is a guest."""
-    return normalize_mode(mode) != ADMIN
+    return mode != ADMIN
 
 
 # ── tool list ──

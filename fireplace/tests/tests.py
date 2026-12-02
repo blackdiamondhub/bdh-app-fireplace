@@ -683,8 +683,6 @@ class ViewTests(Fresh, TestCase):
         self.assertTrue(_is_guest(NS()))  # no identity at all
         self.assertTrue(_is_guest(NS(bdh_mode="guest", user=plain)))
         self.assertFalse(_is_guest(NS(bdh_mode="admin", user=plain)))
-        self.assertFalse(_is_guest(NS(bdh_mode="owner", user=plain)))  # a hub before SDK 0.57
-        self.assertTrue(_is_guest(NS(bdh_mode="dashboard", user=plain)))
         self.assertFalse(_is_guest(NS(bdh_mode="guest", user=staff)))
 
 
@@ -978,9 +976,7 @@ class AssistantTests(Fresh, TestCase):
             tool = next(t for t in assistant.tools(mode=mode) if t.id == "apply_preset")
             return tool.params["properties"]["preset"]["enum"][4:]
         # Guests see their presets too; admins only the house's, as on the page.
-        # ("dashboard" and "owner": what hubs before SDK 0.57 called the roles.)
-        self.assertEqual((presets("guest"), presets("dashboard"), presets("admin"), presets("owner")),
-                         (["House", "Cozy"], ["House", "Cozy"], ["House"], ["House"]))
+        self.assertEqual((presets("guest"), presets("admin")), (["House", "Cozy"], ["House"]))
         self.assertIn("14 days", next(t for t in assistant.tools(mode="guest") if t.id == "save_preset").description)
         self.assertIn("house preset", next(t for t in assistant.tools(mode="admin") if t.id == "save_preset").description)
         with self.assertRaisesRegex(assistant.ToolError, "no preset called 'Cozy'"):
