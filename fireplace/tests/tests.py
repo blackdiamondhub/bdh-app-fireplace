@@ -1128,9 +1128,54 @@ class WorkerSurvivesEveryPollFailureTests(Fresh, SimpleTestCase):
         polls, died = self._run_loop(list(self.STEPS))
         self.assertEqual((polls, died), (self.POLLS, []))
 
-    def test_a_failed_schedule_waits_the_fast_cadence_not_a_busy_loop(self):
+    def test_a_failed_schedule_waits_the_failure_cadence_not_a_busy_loop(self):
         with patch.object(service, "age", _boom):
-            self.assertEqual(worker._next_wait(), service.FAST_POLL)
+            self.assertEqual(worker._next_wait(), worker.FAIL_MIN)
+
+    def test_failed_passes_retry_on_a_bounded_cadence_and_refresh_once_the_hub_is_back(self):
+        """The hub is down for six passes: the waits back off 15 s to a 120 s cap (not 1 s, not the
+        slow cadence), the first pass after it returns polls, and the normal schedule resumes."""
+        import threading
+
+        stop, waits, polled, died = threading.Event(), [], [], []
+        case = self
+
+        class Wake:
+            def wait(self, timeout=None):
+                waits.append(timeout)
+                case.tick(timeout)
+                if len(waits) >= 9:
+                    stop.set()
+                return False
+
+            def clear(self):
+                pass
+
+        real_get, real_poll = secrets.get, service.poll
+
+        def get(*args, **kwargs):
+            if len(waits) <= 6:  # passes 1-6: the hub is restarting
+                _broker_down()
+            return real_get(*args, **kwargs)
+
+        def poll():
+            polled.append(self.now)
+            return real_poll()
+
+        with patch.object(worker, "_wake", Wake()), patch.object(secrets, "get", get), \
+                patch.object(service, "poll", poll), \
+                patch.object(threading, "excepthook", lambda a: died.append(a.exc_type)):
+            t = threading.Thread(target=worker._loop, args=(stop,), daemon=True)
+            t.start()
+            t.join(10)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(died, [])
+        fail = [15.0, 30.0, 60.0, 120.0, 120.0, 120.0]
+        self.assertEqual(waits, [worker.START_DELAY] + fail + [service.SLOW_POLL, service.SLOW_POLL])
+        self.assertEqual(len(polled), 2, "the first pass after the hub returns polls, then the normal cadence")
+        self.assertEqual(polled[0], 10_000.0 + worker.START_DELAY + sum(fail))
+        self.assertEqual(len(service.state(max_age=1e9)["fireplaces"]), 2)
+        self.assertIsNone(service.state(max_age=1e9)["error"])
 
     def test_negative_control_an_unguarded_loop_dies_on_the_broker_error(self):
         polls, died = self._run_loop([self.STEPS[0]], loop_body=lambda: (worker.tick(), worker.prune()))
