@@ -55,8 +55,8 @@ def tick():
         service.poll()
     except (cloud.CloudError, cloud.NotConfigured) as exc:
         log.info("Fireplace poll failed: %s", exc)
-    except Exception:  # noqa: BLE001
-        log.exception("Fireplace poll failed")
+    except Exception as exc:  # noqa: BLE001 - never log upstream text
+        log.error("Fireplace poll failed (%s)", type(exc).__name__)
 
 
 #: Check for expired guest presets this often, even if nobody opens the page.
@@ -72,18 +72,39 @@ def prune():
     _pruned_at = now
     try:
         service.prune_guest_looks()
-    except Exception:  # noqa: BLE001
-        log.exception("Pruning guest presets failed")
+    except Exception as exc:  # noqa: BLE001 - never log upstream text
+        log.error("Pruning guest presets failed (%s)", type(exc).__name__)
 
 
-def _loop():
+def _loop(stop=None):
+    stop = stop or threading.Event()
     _wake.wait(START_DELAY)
-    while True:
+    while not stop.is_set():
         _wake.clear()
-        tick()
-        prune()
+        _guarded_tick()
+        _wake.wait(_next_wait())
+
+
+def _guarded_tick():
+    """One poll and prune that can never end the thread. Anything they raise (the hub restarting
+    while ``cloud.configured()`` reads the account, say) is logged by type, never its text, and the
+    next poll runs on schedule; a dead worker would leave the snapshot and the homepage stale until
+    the app restarted."""
+    for step in (tick, prune):
+        try:
+            step()
+        except Exception as exc:  # noqa: BLE001 - keep polling; never log upstream text
+            log.error("Fireplace %s failed (%s); trying again next poll", step.__name__, type(exc).__name__)
+
+
+def _next_wait():
+    """Seconds to the next poll; the fast cadence if that can't be worked out (never a busy loop)."""
+    try:
         a = service.age() or 0
-        _wake.wait(max(1.0, service.poll_interval() - a))
+        return max(1.0, service.poll_interval() - a)
+    except Exception as exc:  # noqa: BLE001
+        log.error("Fireplace poll schedule failed (%s)", type(exc).__name__)
+        return service.FAST_POLL
 
 
 def poke():
