@@ -1018,3 +1018,174 @@ class AssistantTests(Fresh, TestCase):
                          "The Den fireplace is off.")
         with self.assertRaises(assistant.ToolError):
             hooks.run(spec, "run_tool", tool_id="nope", args={}, mode="guest")
+
+class _InstantWake:
+    """The worker's wake event without the waits; each wait moves the fake clock past every cadence."""
+
+    def __init__(self, case):
+        self.case = case
+
+    def wait(self, timeout=None):
+        self.case.tick(4000)  # past SLOW_POLL and PRUNE_EVERY: every step is due again
+        return True
+
+    def clear(self):
+        pass
+
+    def set(self):
+        pass
+
+
+def _broker_down(*args, **kwargs):
+    from bdh_sdk.rpc import BrokerError
+    raise BrokerError("broker connection failed after connecting: RemoteDisconnected", "unavailable",
+                      maybe_sent=True)
+
+
+def _boom(*args, **kwargs):
+    raise RuntimeError("boom")
+
+
+class WorkerSurvivesEveryPollFailureTests(Fresh, SimpleTestCase):
+    """A poll that raises, at any step, never ends the worker thread: the next poll still runs.
+
+    Each hub restart makes broker calls raise ``BrokerError``. ``cloud.configured()`` reads a setting
+    and a secret from the hub outside ``tick``'s try, so one such error ended the worker and the
+    fireplace snapshot (and the homepage's "left on" status) went stale until the app restarted.
+    """
+
+    POLLS = 3
+
+    # Every call in one pass of the loop, including the ones outside tick's own try.
+    STEPS = (
+        ("account setting read (broker down)", cloud, "app_setting", _broker_down),
+        ("password read (broker down)", secrets, "get", _broker_down),
+        ("snapshot age", service, "age", _boom),
+        ("poll interval", service, "poll_interval", _boom),
+        ("viewer check", service, "viewer_active", _boom),
+        ("clock", cloud, "clock", _boom),
+        ("poll", service, "poll", _boom),
+        ("prune guest presets (broker down)", service, "prune_guest_looks", _broker_down),
+    )
+
+    def _run_loop(self, failing, loop_body=None):
+        """Run worker._loop in a thread for POLLS polls; return (polls run, uncaught errors)."""
+        import contextlib
+        import threading
+
+        stop = threading.Event()
+        polls, died = [], []
+        real_tick = worker.tick
+        self.reached = {}
+
+        def tick(*args, **kwargs):
+            polls.append(1)
+            if len(polls) >= self.POLLS:
+                stop.set()
+            return real_tick(*args, **kwargs)
+
+        def counted(label, fn):
+            def run(*args, **kwargs):
+                self.reached[label] = self.reached.get(label, 0) + 1
+                return fn(*args, **kwargs)
+            return run
+
+        with contextlib.ExitStack() as stack:
+            # A healthy pass first: signed in, a poll and a prune due every time, both no-ops.
+            stack.enter_context(patch.object(worker, "_wake", _InstantWake(self)))
+            stack.enter_context(patch.object(worker, "_pruned_at", None))
+            stack.enter_context(patch.object(worker, "tick", tick))
+            stack.enter_context(patch.object(service, "poll", lambda: None))
+            stack.enter_context(patch.object(service, "prune_guest_looks", lambda: None))
+            stack.enter_context(patch.object(threading, "excepthook", lambda a: died.append(a.exc_type)))
+            if loop_body is not None:
+                stack.enter_context(patch.object(worker, "_guarded_tick", loop_body))
+            for label, owner, name, fn in self.STEPS:
+                failing_fn = next((f[3] for f in failing if f[0] == label), None)
+                stack.enter_context(patch.object(owner, name, counted(label, failing_fn or getattr(owner, name))))
+            t = threading.Thread(target=worker._loop, args=(stop,), daemon=True)
+            t.start()
+            t.join(10)
+            self.assertFalse(t.is_alive(), "the worker loop never stopped")
+        return len(polls), died
+
+    def test_a_healthy_pass_reaches_every_step(self):
+        polls, died = self._run_loop([])
+        self.assertEqual((polls, died), (self.POLLS, []))
+        for label, *_ in self.STEPS:
+            self.assertGreaterEqual(self.reached.get(label, 0), self.POLLS, f"{label} isn't reached")
+
+    def test_every_step_that_raises_leaves_the_loop_running(self):
+        for step in self.STEPS:
+            label = step[0]
+            with self.subTest(step=label):
+                polls, died = self._run_loop([step])
+                self.assertEqual(died, [], f"{label}: the worker thread died")
+                self.assertEqual(polls, self.POLLS, f"{label}: the next poll didn't run")
+                self.assertGreaterEqual(self.reached.get(label, 0), self.POLLS, f"{label}: the step never ran")
+
+    def test_every_step_raising_at_once_still_polls_again(self):
+        polls, died = self._run_loop(list(self.STEPS))
+        self.assertEqual((polls, died), (self.POLLS, []))
+
+    def test_a_failed_schedule_waits_the_failure_cadence_not_a_busy_loop(self):
+        with patch.object(service, "age", _boom):
+            self.assertEqual(worker._next_wait(), worker.FAIL_MIN)
+
+    def test_failed_passes_retry_on_a_bounded_cadence_and_refresh_once_the_hub_is_back(self):
+        """The hub is down for six passes: the waits back off 15 s to a 120 s cap (not 1 s, not the
+        slow cadence), the first pass after it returns polls, and the normal schedule resumes."""
+        import threading
+
+        stop, waits, polled, died = threading.Event(), [], [], []
+        case = self
+
+        class Wake:
+            def wait(self, timeout=None):
+                waits.append(timeout)
+                case.tick(timeout)
+                if len(waits) >= 9:
+                    stop.set()
+                return False
+
+            def clear(self):
+                pass
+
+        real_get, real_poll = secrets.get, service.poll
+
+        def get(*args, **kwargs):
+            if len(waits) <= 6:  # passes 1-6: the hub is restarting
+                _broker_down()
+            return real_get(*args, **kwargs)
+
+        def poll():
+            polled.append(self.now)
+            return real_poll()
+
+        with patch.object(worker, "_wake", Wake()), patch.object(secrets, "get", get), \
+                patch.object(service, "poll", poll), \
+                patch.object(threading, "excepthook", lambda a: died.append(a.exc_type)):
+            t = threading.Thread(target=worker._loop, args=(stop,), daemon=True)
+            t.start()
+            t.join(10)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(died, [])
+        fail = [15.0, 30.0, 60.0, 120.0, 120.0, 120.0]
+        self.assertEqual(waits, [worker.START_DELAY] + fail + [service.SLOW_POLL, service.SLOW_POLL])
+        self.assertEqual(len(polled), 2, "the first pass after the hub returns polls, then the normal cadence")
+        self.assertEqual(polled[0], 10_000.0 + worker.START_DELAY + sum(fail))
+        self.assertEqual(len(service.state(max_age=1e9)["fireplaces"]), 2)
+        self.assertIsNone(service.state(max_age=1e9)["error"])
+
+    def test_negative_control_an_unguarded_loop_dies_on_the_broker_error(self):
+        polls, died = self._run_loop([self.STEPS[0]], loop_body=lambda: (worker.tick(), worker.prune()))
+        from bdh_sdk.rpc import BrokerError
+        self.assertEqual(polls, 1)
+        self.assertEqual(died, [BrokerError])
+
+    def test_the_failure_is_logged_by_type_only(self):
+        with self.assertLogs("fireplace.worker", level="ERROR") as logs:
+            self._run_loop([self.STEPS[0]])
+        text = "\n".join(logs.output)
+        self.assertIn("BrokerError", text)
+        self.assertNotIn("RemoteDisconnected", text)
