@@ -4,8 +4,8 @@
  */
 (function () {
   "use strict";
-  const { CardState, nextSeq, PRESETS, SWATCHES, MEDIA, hexToRgb, rgbToHex, rendererModel, statusText, lookMatches, heaterButton } =
-    window.FireplaceCore;
+  const { CardState, nextSeq, PRESETS, SWATCHES, MEDIA, hexToRgb, rgbToHex, rendererModel, statusText, lookMatches,
+    tempText, toUnits } = window.FireplaceCore;
 
   const root = document.getElementById("fp");
   if (!root) return;
@@ -92,6 +92,18 @@
     `<div class="fp-sw" data-sw="${key}">${SWATCHES.map((h) =>
       `<button type="button" data-hex="${h}" style="background:${h}" title="${h}"></button>`).join("")}` +
     `<input type="color" title="Custom colour"></div>`;
+  // The heater: Off · Manual (a level) · Thermostat (a room target). All exclusive.
+  const HEAT_MODES = [["off", "Off"], ["manual", "Manual"], ["thermo", "Thermostat"]];
+  const HEAT_LEVELS = [["fan", "Fan only"], ["low", "Low"], ["high", "High"], ["boost", "Boost"]];
+  const LEVEL_HELP = {
+    fan: "Blower only, no heat.",
+    low: "Half heat, saves energy.",
+    high: "Full heat.",
+    boost: "Full heat, extra blower for 30 min.",
+  };
+  const MODE_HELP = "Manual and Thermostat cancel each other: choosing one turns the other off.";
+  // No claim about what flame Off does to the heat properties: that isn't confirmed (#10).
+  const FLAME_OFF_HELP = "Turn the flame on to use the heater.";
 
   function build(dsn) {
     destroyUi();
@@ -113,11 +125,21 @@
       </div>
       <div class="fp-panel" data-panel="heat">
         <h4>${ICON("fa-temperature-half")}Heat</h4>
-        ${row("Heater", `<div class="fp-seg"><button type="button" data-heater="0">Off</button><button type="button" data-heater="1">Low</button><button type="button" data-heater="2">High</button></div>`)}
-        ${row("Target", `<div class="fp-step"><button type="button" data-temp="-1">−</button><span class="fp-tv"></span><button type="button" data-temp="1">+</button></div>`)}
-        <div class="fp-pair">
-          ${row("Eco", `<span class="fp-sp"></span>${tog("eco")}`)}
-          ${row("Boost", `<span class="fp-sp"></span>${tog("boost")}`)}
+        <div class="fp-why" role="note" hidden><span>Heat needs the flame on.</span><button type="button" class="fp-flameon">${ICON("fa-fire")}Turn flame on</button></div>
+        <div class="fp-row fp-wrap"><span class="fp-rl" id="fp-hl">Heater</span>
+          <div class="fp-chips c3" role="radiogroup" aria-labelledby="fp-hl">${HEAT_MODES.map(([k, t]) =>
+            `<button type="button" class="fp-chip" role="radio" aria-checked="false" data-mode="${k}">${t}</button>`).join("")}</div>
+        </div>
+        <p class="fp-help fp-mhelp"></p>
+        <div class="fp-lrow" hidden>
+          <div class="fp-row fp-wrap"><span class="fp-rl" id="fp-ll">Level</span>
+            <div class="fp-chips c4" role="radiogroup" aria-labelledby="fp-ll">${HEAT_LEVELS.map(([k, t]) =>
+              `<button type="button" class="fp-chip" role="radio" aria-checked="false" data-level="${k}">${t}</button>`).join("")}</div>
+          </div>
+          <p class="fp-help fp-ldesc"></p>
+        </div>
+        <div class="fp-trow" hidden>
+          <div class="fp-row fp-wrap"><span class="fp-rl">Room target</span><div class="fp-step"><button type="button" data-temp="-1" aria-label="Cooler">−</button><span class="fp-tv" role="status"></span><button type="button" data-temp="1" aria-label="Warmer">+</button></div></div>
         </div>
       </div>
       <div class="fp-panel" data-panel="flame">
@@ -159,6 +181,8 @@
       dsn,
       name: $(".fp-nm"), status: $(".fp-st"), icon: $(".fp-ic"), pwr: $(".fp-pwr"), media: $(".fp-media"),
       box: $(".fp-box"), canvas: $("canvas"), offmsg: $(".fp-offmsg span"), tv: $(".fp-tv"),
+      heatPuck: $('.fp-puck[data-p="heat"]'), why: $(".fp-why"), mhelp: $(".fp-mhelp"), lrow: $(".fp-lrow"),
+      ldesc: $(".fp-ldesc"), trow: $(".fp-trow"),
       dragging: false, renderer: null, debug: null,
     };
 
@@ -173,7 +197,9 @@
       card.panel = card.panel === b.dataset.p ? null : b.dataset.p;
       render();
     }));
-    $$("[data-heater]").forEach((b) => b.addEventListener("click", () => act("heater", +b.dataset.heater)));
+    $$("[data-mode]").forEach((b) => b.addEventListener("click", () => act("heat", b.dataset.mode)));
+    $$("[data-level]").forEach((b) => b.addEventListener("click", () => act("heat", b.dataset.level)));
+    $(".fp-flameon").addEventListener("click", () => act("power"));
     $$("[data-temp]").forEach((b) => b.addEventListener("click", () => act("temp", +b.dataset.temp)));
     $$("[data-flag]").forEach((i) => i.addEventListener("change", () => act(i.dataset.flag, i.checked)));
     $$("[data-set]").forEach((i) => {
@@ -262,6 +288,36 @@
     ui.debug = { timer };
   }
 
+  // ── the heat panel ──
+  function renderHeat(m) {
+    const usable = !!m.available && !!m.power;
+    const units = data.units;
+    cardEl.querySelectorAll("[data-mode]").forEach((b) => {
+      const on = usable && b.dataset.mode === m.mode;
+      b.classList.toggle("fp-act", on);
+      b.setAttribute("aria-checked", on ? "true" : "false");
+      b.disabled = !usable;
+    });
+    ui.why.hidden = !(m.available && !m.power);
+    ui.mhelp.textContent = usable ? MODE_HELP : FLAME_OFF_HELP;
+    ui.lrow.hidden = !(usable && m.mode === "manual");
+    cardEl.querySelectorAll("[data-level]").forEach((b) => {
+      const on = b.dataset.level === m.level;
+      b.classList.toggle("fp-act", on);
+      b.setAttribute("aria-checked", on ? "true" : "false");
+    });
+    ui.ldesc.textContent = LEVEL_HELP[m.level] || "";
+    ui.trow.hidden = !(usable && m.mode === "thermo");
+    if (m.setpoint != null) {
+      const top = m.setpoint >= m.maxT;
+      const bottom = m.setpoint <= m.minT;
+      ui.tv.innerHTML = tempText(m.setpoint, units) + (top ? "<small>Highest</small>" : bottom ? "<small>Lowest</small>" : "");
+      ui.tv.setAttribute("aria-label",
+        `Target ${toUnits(m.setpoint, units)} degrees ${units === "imperial" ? "Fahrenheit" : "Celsius"}`);
+      cardEl.querySelectorAll("[data-temp]").forEach((b) => (b.disabled = +b.dataset.temp > 0 ? top : bottom));
+    }
+  }
+
   // ── the card's _render ──
   function render() {
     if (!ui) return;
@@ -271,19 +327,20 @@
     const media = mediaFor(ui.dsn);
 
     ui.name.textContent = fp ? fp.name : "";
-    ui.status.innerHTML = statusText(m);
+    ui.status.innerHTML = statusText(m, data.units);
     ui.icon.classList.toggle("fp-on", !!m.power);
     ui.pwr.classList.toggle("fp-on", !!m.power);
     ui.pwr.disabled = !m.available;
     ui.media.innerHTML = media === "logs" ? `${ICON("fa-tree")}Logs` : `${ICON("fa-gem")}Crystals`;
     ui.box.classList.toggle("fp-on", !!m.power);
     ui.offmsg.textContent = m.available ? "Off — tap power or a preset" : "Unavailable";
-    if (!m.power) card.panel = null;
+    // Heat stays open with the flame off: it says why there's no heat and how to get it back.
+    if (!m.available || (!m.power && card.panel !== "heat")) card.panel = null;
+    ui.heatPuck.classList.toggle("fp-keep", !!m.available && !m.power);
 
     cardEl.querySelectorAll(".fp-puck").forEach((b) => b.classList.toggle("fp-sel", b.dataset.p === card.panel));
     cardEl.querySelectorAll(".fp-panel").forEach((p) => p.classList.toggle("fp-open", p.dataset.panel === card.panel));
-    cardEl.querySelectorAll("[data-heater]").forEach((b) => b.classList.toggle("fp-act", +b.dataset.heater === heaterButton(m)));
-    ui.tv.textContent = m.setpoint == null ? "–" : `${m.setpoint}°C`;
+    renderHeat(m);
     cardEl.querySelectorAll("[data-flag]").forEach((i) => (i.checked = !!m[i.dataset.flag]));
     cardEl.querySelectorAll("[data-set]").forEach((i) => {
       if (!ui.dragging && m[i.dataset.set] != null) i.value = m[i.dataset.set];

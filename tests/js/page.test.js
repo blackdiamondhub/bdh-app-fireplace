@@ -16,7 +16,7 @@ function element(extra) {
     classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
     querySelector: (sel) => (kids[sel] = kids[sel] || element()),
     querySelectorAll: () => [],
-    addEventListener() {},
+    addEventListener() {}, setAttribute() {}, removeAttribute() {},
   }, extra || {});
 }
 
