@@ -14,9 +14,10 @@
   any other value is a change made elsewhere and shows at once, even while your change is in flight.
 - At a setpoint past what BDH can write (24 °C set on the fireplace; BDH writes 18-23), the page
   keeps showing 24 and + does nothing, instead of sending 23.
-- Known limit: a change made elsewhere *back* to the value from before your change (for example
-  the heater turned Off in the Napoleon app right after you set Low here) looks the same as a
-  poll that hasn't caught up yet, so it shows only when your change's 12 s window ends.
+- Known limit: a change made elsewhere *back* to the value from before your change, or to the value
+  of an earlier change you made (for example the heater turned Off in the Napoleon app right after
+  you set Low here), looks the same as a poll that hasn't caught up yet. It can stay hidden while
+  your change's request is outstanding (up to 45 s) plus 12 s after it completes.
 - The page times its 12 s window with `performance.now()`, so a clock change on the display
   doesn't cut it short or stretch it.
 
