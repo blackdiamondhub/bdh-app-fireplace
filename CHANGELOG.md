@@ -8,6 +8,15 @@
 - A change you just made only hides a poll that still shows the value from before it. If the
   fireplace reports a different value (changed elsewhere meanwhile), that shows at once instead of
   being hidden for up to 12 s. This applies to the page and the server.
+- Overlapping requests and polls are ordered: an older reply or poll never replaces a newer one,
+  a write in flight always shows, and a failed action rolls back only itself.
+- At a setpoint past what BDH can write (24 °C set on the fireplace; BDH writes 18-23), the page
+  keeps showing 24 and + does nothing, instead of sending 23.
+- Known limit: a change made elsewhere *back* to the value from before your change (for example
+  the heater turned Off in the Napoleon app right after you set Low here) looks the same as a
+  poll that hasn't caught up yet, so it shows only when your change's 12 s window ends.
+- The page times its 12 s window with `performance.now()`, so a clock change on the display
+  doesn't cut it short or stretch it.
 
 ## 1.2.0b6
 

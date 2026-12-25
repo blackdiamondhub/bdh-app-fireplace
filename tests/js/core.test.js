@@ -364,3 +364,20 @@ test('+ past the writable ceiling does nothing; the recorded 24 °C still shows'
   bottom.advance(700);
   assert.deepEqual(bottom.sent, []);
 });
+
+test('pending values are timed on performance.now, not the wall clock', async () => {
+  const realNow = Date.now;
+  try {
+    const card = new core.CardState(() => Promise.resolve(null), {});
+    card.setServer(model({ heater: 0 }));
+    card.act('heater', 1);
+    Date.now = () => realNow() + 24 * 3600 * 1000; // the display's clock jumps a day ahead
+    assert.equal(card.model().heater, 1);
+    Date.now = () => realNow() - 24 * 3600 * 1000; // ...or back
+    await new Promise((r) => setImmediate(r)); // acknowledged
+    card.setServer(model({ heater: 0 }));
+    assert.equal(card.model().heater, 1); // a lagging poll; the 12 s window isn't over
+  } finally {
+    Date.now = realNow;
+  }
+});

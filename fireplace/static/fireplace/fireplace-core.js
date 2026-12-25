@@ -31,6 +31,9 @@
       : "#ff5a1e";
   const sameVal = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
+  const monotonicNow = () =>
+    typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
+
   // Orders requests: snapshots, sends and replies on this page all take the next number.
   let lastSeq = 0;
   const nextSeq = () => ++lastSeq;
@@ -52,11 +55,12 @@
      * @param {(action: string, value: any) => Promise<any>} send  POSTs one action; resolves with
      *   the server's shaped fireplace ({model}) or rejects with an Error.
      * @param {{onChange?: function, onError?: function, now?: function, setTimeout?: function,
-     *          clearTimeout?: function}} opts
+     *          clearTimeout?: function}} opts  now: milliseconds on a monotonic clock (default performance.now)
      */
     constructor(send, opts) {
       this.send = send;
-      this.opts = Object.assign({ onChange() {}, onError() {}, now: () => Date.now() }, opts || {});
+      // A monotonic clock: a wall-clock change on the display mustn't end or stretch a pending value.
+      this.opts = Object.assign({ onChange() {}, onError() {}, now: monotonicNow }, opts || {});
       this._setTimeout = this.opts.setTimeout || ((f, ms) => setTimeout(f, ms));
       this._clearTimeout = this.opts.clearTimeout || ((t) => clearTimeout(t));
       this.server = null;
