@@ -68,6 +68,8 @@ test('status line', () => {
   assert.equal(core.statusText(model()), '<b>On</b> · Flame 3/5 · Heat <b>Low</b> · 21°C');
   assert.equal(core.statusText(model({ heater: 2, setpoint: null })), '<b>On</b> · Flame 3/5 · Heat <b>High</b> · –°C');
   assert.equal(core.statusText(model({ heater: 0 })), '<b>On</b> · Flame 3/5 · Heater off');
+  assert.equal(core.statusText(model({ heater: 0, heat: 'fan' })), '<b>On</b> · Flame 3/5 · <b>Fan only</b>');
+  assert.equal(core.statusText(model({ heater: 0, heat: 'boost' })), '<b>On</b> · Flame 3/5 · Heat <b>Boost</b> · 21°C');
 });
 
 test('model: off fireplace shows the heater off', () => {

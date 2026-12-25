@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.2.0b8
+
+- Heater Low now turns on the fireplace's Eco mode (`eco_mode=1`), which is what the Napoleon app
+  calls half power. It used to send `heater=1`, which is Fan only: the blower with no heat.
+  Recorded on the Living Room fireplace: Fan only is `heater=1`, High (the app's "On")
+  `heater=2`, Low (Eco) `eco_mode=1`, Boost `boost_mode=1`, and the fireplace turns the other
+  modes off itself.
+- The heater's mode is read from all four properties, so Fan only, Low, High and Boost made in the
+  Napoleon app show correctly. Off turns off whichever mode is on. Eco and Boost are heater modes,
+  not extra switches: turning one on replaces the others.
 ## 1.2.0b7
 
 - Changes made outside the app (the Napoleon app, the remote) show on the next poll. The heater

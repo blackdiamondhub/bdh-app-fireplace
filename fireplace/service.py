@@ -36,6 +36,13 @@ FLAME_COLOUR = (0, 4)
 #: pynapoleon accepts ember_bed_brightness 0..4.
 EMBER_MAX = 4
 HEATER_VALUES = (0, 1, 2)
+#: The heater's modes. Each is one Ayla property, and the fireplace turns the
+#: others off itself (recorded live): Fan only heater=1, Low eco_mode=1,
+#: High heater=2, Boost boost_mode=1. Low is *not* heater=1; that's Fan only.
+HEAT_MODES = ("off", "fan", "low", "high", "boost")
+#: The old page's Off / Low / High buttons.
+HEATER_HEAT = {0: "off", 1: "low", 2: "high"}
+HEAT_HEATER = {"low": 1, "high": 2}
 FAVOURITES = (
     ("partytime", "Party Time"),
     ("campfirewarmth", "Campfire"),
@@ -45,8 +52,6 @@ FAVOURITES = (
 FAVOURITE_IDS = tuple(f for f, _ in FAVOURITES)
 
 FLAGS = {
-    "eco": ("eco_mode", "set_eco_mode"),
-    "boost": ("boost_mode", "set_boost_mode"),
     "ember_cycle": ("ember_bed_cycling", "set_ember_bed_cycling"),
     "top_cycle": ("top_light_cycling", "set_top_light_cycling"),
 }
@@ -55,8 +60,8 @@ LEVELS = {
     "orange": ("orange_flame", "set_orange_flame", FLAME_COLOUR),
     "yellow": ("yellow_flame", "set_yellow_flame", FLAME_COLOUR),
 }
-ACTIONS = ("power", "heater", "temp", "ember_bri", "ember_rgb", "top_on", "top_rgb", "favourite", "look",
-           *LEVELS, *FLAGS)
+ACTIONS = ("power", "heater", "eco", "boost", "temp", "ember_bri", "ember_rgb", "top_on", "top_rgb",
+           "favourite", "look", *LEVELS, *FLAGS)
 
 #: A saved look: the flame and lights, never the heater. Model key -> FireplaceState field.
 LOOK_FIELDS = {
@@ -315,7 +320,7 @@ def _effective(entry: Entry):
         return state
     over = {}
     for field, rec in list(pend.items()):
-        polled = getattr(state, field, None)
+        polled = _get(state, field)
         landed = rec.after is not None and entry.seq >= rec.after
         if now > rec.until:
             del pend[field]
@@ -323,10 +328,40 @@ def _effective(entry: Entry):
             if landed:
                 del pend[field]
         elif polled in rec.stale:
-            over[field] = rec.value
+            over.update(_put(field, rec.value))
         else:
             del pend[field]  # changed outside this app: that wins
     return dataclasses.replace(state, **over) if over else state
+
+
+def heat_of(state) -> str:
+    """The heater's mode from what the fireplace reports.
+
+    The fireplace keeps one mode on and turns the others off, but for a moment
+    after a change two can be set; the newer-looking one wins.
+    """
+    if state.boost_mode:
+        return "boost"
+    if state.eco_mode:
+        return "low"
+    if state.heater == 2:
+        return "high"
+    if state.heater == 1:
+        return "fan"
+    return "off"
+
+
+def _get(state, field):
+    """A state field, or ``heat`` (the mode, from several fields)."""
+    return heat_of(state) if field == "heat" else getattr(state, field, None)
+
+
+def _put(field, value) -> dict:
+    """FireplaceState fields that make ``_get(state, field) == value``."""
+    if field != "heat":
+        return {field: value}
+    return {"heater": {"fan": 1, "high": 2}.get(value, 0), "eco_mode": value == "low",
+            "boost_mode": value == "boost"}
 
 
 def _rgb(v):
@@ -339,10 +374,13 @@ def model(state, online: bool = True) -> dict:
     bri = state.ember_bed_brightness or 0
     top = _rgb(state.top_light_rgb)
     fav = state.current_favourite if state.current_favourite in FAVOURITE_IDS else None
+    heat = heat_of(state) if power else "off"
     return {
         "available": bool(online) and state.power is not None,
         "power": power,
-        "heater": (state.heater or 0) if power else 0,
+        "heat": heat,
+        # The old Off / Low / High buttons: Fan only and Boost light none of them.
+        "heater": HEAT_HEATER.get(heat, 0),
         "setpoint": state.setpoint_c,
         "minT": MIN_T,
         "maxT": MAX_T,
@@ -358,8 +396,8 @@ def model(state, online: bool = True) -> dict:
         "top_rgb": top,
         "favourite": fav,
         "favourites": [{"id": f, "name": n} for f, n in FAVOURITES],
-        "eco": bool(state.eco_mode),
-        "boost": bool(state.boost_mode),
+        "eco": heat == "low",
+        "boost": heat == "boost",
         "ember_cycle": bool(state.ember_bed_cycling),
         "top_cycle": bool(state.top_light_cycling),
     }
@@ -413,7 +451,7 @@ def validate(action, value):
     """Check ``value`` for ``action``; returns the normalised value."""
     if action not in ACTIONS:
         raise Invalid(f"Unknown action {action!r}")
-    if action in ("power", "top_on") or action in FLAGS:
+    if action in ("power", "top_on", "eco", "boost") or action in FLAGS:
         return _bool(value, action)
     if action == "heater":
         return _int(value, 0, 2, "heater")
@@ -578,15 +616,16 @@ def plan(state, action, value) -> list[tuple[str, object, str, object]]:
 
     if action == "power":
         return [("set_power", value, "power", value)]
-    if action == "heater":
-        if value == 0:
-            if not on or state.heater == 0:
-                return []
-            return [("set_heater", 0, "heater", 0)]
-        steps = list(power_on)
-        if state.heater != value:
-            steps.append(("set_heater", value, "heater", value))
-        return steps
+    if action in ("heater", "eco", "boost"):
+        cur = heat_of(state) if on else "off"
+        if action == "heater":
+            want = HEATER_HEAT[value]
+        elif value:
+            want = "low" if action == "eco" else "boost"
+        else:
+            # Turning Eco or Boost off is Off, but only when that's the mode showing.
+            want = "off" if cur == ("low" if action == "eco" else "boost") else cur
+        return _heat_steps(state, on, cur, want)
     if action == "temp":
         need_on()
         if state.setpoint_c == value:
@@ -641,6 +680,35 @@ def plan(state, action, value) -> list[tuple[str, object, str, object]]:
     raise Invalid(f"Unknown action {action!r}")  # pragma: no cover
 
 
+#: How each heater mode is written: one property; the fireplace turns the others off.
+HEAT_WRITE = {
+    "fan": ("set_heater", 1),
+    "low": ("set_eco_mode", True),
+    "high": ("set_heater", 2),
+    "boost": ("set_boost_mode", True),
+}
+
+
+def _heat_steps(state, on, cur, want):
+    """Steps to change the heater from mode ``cur`` to ``want`` (all recorded as field ``heat``)."""
+    if want == cur:
+        return []
+    if want == "off":
+        # Off is the active property back to 0 (each one that's set, if the
+        # fireplace reports more than one for a moment).
+        steps = []
+        if state.boost_mode:
+            steps.append(("set_boost_mode", False, "heat", "off"))
+        if state.eco_mode:
+            steps.append(("set_eco_mode", False, "heat", "off"))
+        if state.heater:
+            steps.append(("set_heater", 0, "heat", "off"))
+        return steps
+    setter, arg = HEAT_WRITE[want]
+    power_on = [] if on else [("set_power", True, "power", True)]
+    return power_on + [(setter, arg, "heat", want)]
+
+
 def _entry(dsn) -> Entry:
     with _lock:
         entry = _entries.get(dsn)
@@ -674,7 +742,7 @@ def act(dsn, action, value) -> dict:
         for _, _, field, new in steps:
             # Values a lagging read may still show: the one before this
             # write, and those of earlier writes to the field.
-            stale = {getattr(entry.state, field, None)}
+            stale = {_get(entry.state, field)}
             prev = pend.get(field)
             if prev is not None:
                 stale |= prev.stale | {prev.value}

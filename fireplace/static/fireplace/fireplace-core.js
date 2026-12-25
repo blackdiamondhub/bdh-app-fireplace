@@ -46,7 +46,10 @@
   function statusText(m) {
     if (!m.available) return "Unavailable";
     if (!m.power) return "Off";
-    const heat = m.heater ? `Heat <b>${m.heater === 2 ? "High" : "Low"}</b> · ${m.setpoint == null ? "–" : m.setpoint}°C` : "Heater off";
+    // heater: the Off/Low/High buttons (Low is Eco); Fan only and Boost light none of them.
+    const level = m.heater ? (m.heater === 2 ? "High" : "Low") : m.heat === "boost" ? "Boost" : null;
+    const heat = level ? `Heat <b>${level}</b> · ${m.setpoint == null ? "–" : m.setpoint}°C`
+      : m.heat === "fan" ? "<b>Fan only</b>" : "Heater off";
     return `<b>On</b> · Flame ${m.flame_speed}/5 · ${heat}`;
   }
 
