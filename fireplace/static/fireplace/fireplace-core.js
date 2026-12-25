@@ -89,9 +89,10 @@
           continue;
         }
         if (sameVal(m[k], p.value)) {
-          // The write's own value ends it once acknowledged; until then it keeps the field, so
-          // a late echo of an earlier write (Low in Off, Low, Off) can't show.
-          if (p.acked != null) delete this._pending[k];
+          // The write's own value ends it only in a snapshot that has it for sure: the
+          // accepted reply, or one requested after the reply. Until then it keeps the field,
+          // so a late echo of an earlier write (Low in Off, Low, Off) can't show.
+          if (p.acked != null && this._snapSeq >= p.acked) delete this._pending[k];
           continue;
         }
         // A pending value only hides a server value from before it: the one it replaced, or an
@@ -115,7 +116,7 @@
         until: this.opts.now() + PENDING_MS,
         stale: stale.filter((v) => !sameVal(v, value)),
         req: null, // nextSeq() when sent
-        acked: null, // nextSeq() when the server acknowledged it
+        acked: null, // set on the reply: snapshots from this seq on have the write
       };
     }
 
@@ -145,10 +146,12 @@
       }
       return p.then(
         (fp) => {
-          const acked = nextSeq();
+          // `acked`: the first snapshot that surely has the write. The reply if it's shown;
+          // if a newer snapshot already replaced it, the next one requested from now on.
+          const shown = !!(fp && fp.model) && this.setServer(fp.model, seq);
+          const acked = shown ? seq : nextSeq();
           const until = this.opts.now() + PENDING_MS;
           for (const [, rec] of mine) Object.assign(rec, { acked, until });
-          if (fp && fp.model) this.setServer(fp.model, seq);
           this.opts.onChange();
         },
         (err) => {

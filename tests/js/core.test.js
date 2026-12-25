@@ -327,6 +327,21 @@ test('Off, Low, Off: a delayed Low echo does not bring Low back', async () => {
   assert.equal(h.card.model().heater, 0);
   h.advance(core.PENDING_MS + 1);
   assert.equal(h.card.model().heater, 0);
+
+  // A GET sent after Off went out shows Off before Off's reply; that reply is then older and
+  // dropped. The acknowledged Off must not end against the GET (it predates the reply): a
+  // later read still echoing Low keeps Off.
+  const g = deferred({ heater: 0 });
+  g.card.act('heater', 1);
+  g.card.act('heater', 0);
+  g.card.setServer(model({ heater: 0 }));
+  assert.equal(g.card.model().heater, 0);
+  await g.reply(1, { heater: 0 });
+  assert.equal(g.card.model().heater, 0);
+  g.card.setServer(model({ heater: 1 }));
+  assert.equal(g.card.model().heater, 0);
+  await g.reply(0, { heater: 1 });
+  assert.equal(g.card.model().heater, 0);
 });
 
 test('a poll that started before a newer snapshot is dropped', async () => {
