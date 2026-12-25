@@ -4,7 +4,7 @@
  */
 (function () {
   "use strict";
-  const { CardState, PRESETS, SWATCHES, MEDIA, hexToRgb, rgbToHex, rendererModel, statusText, lookMatches } =
+  const { CardState, nextSeq, PRESETS, SWATCHES, MEDIA, hexToRgb, rgbToHex, rendererModel, statusText, lookMatches } =
     window.FireplaceCore;
 
   const root = document.getElementById("fp");
@@ -366,7 +366,8 @@
     emptyEl.querySelector("p").textContent = msg;
   }
 
-  function apply(next) {
+  // `seq`: nextSeq() taken when the request for `next` started; an older reply is dropped.
+  function apply(next, seq) {
     data = next;
     bannerEl.hidden = !(data.error && data.fireplaces.length);
     bannerEl.textContent = data.error || "";
@@ -378,7 +379,7 @@
     }
     emptyEl.hidden = true;
     cardEl.hidden = false;
-    data.fireplaces.forEach((f) => cardFor(f.id).setServer(Object.assign({ available: f.online }, f.model)));
+    data.fireplaces.forEach((f) => cardFor(f.id).setServer(Object.assign({ available: f.online }, f.model), seq));
     if (!data.fireplaces.some((f) => f.id === current)) current = data.fireplaces[0].id;
     if (!ui || ui.dsn !== current) build(current);
     renderTabs();
@@ -387,10 +388,11 @@
 
   async function poll() {
     clearTimeout(pollTimer);
+    const seq = nextSeq();
     try {
       const r = await fetch(STATE_URL, { credentials: "same-origin", cache: "no-store" });
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      apply(await r.json());
+      apply(await r.json(), seq);
     } catch (e) {
       if (!data) showEmpty("Couldn't reach the fireplace service — retrying…", "fa-triangle-exclamation");
     }

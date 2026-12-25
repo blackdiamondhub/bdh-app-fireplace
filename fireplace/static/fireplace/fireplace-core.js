@@ -6,6 +6,8 @@
   "use strict";
 
   const PENDING_MS = 12000;
+  // A write can take this long on the hub (service's cloud.CALL_TIMEOUT) before it fails.
+  const IN_FLIGHT_MS = 45000;
   const EMBER_MAX = 4; // pynapoleon's ember_bed_brightness is 0..4
   const PRESETS = [
     { option: "partytime", name: "Party Time", icon: "fa-champagne-glasses" },
@@ -28,6 +30,10 @@
       ? "#" + a.map((x) => clamp(Math.round(+x), 0, 255).toString(16).padStart(2, "0")).join("")
       : "#ff5a1e";
   const sameVal = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+  // Orders requests: snapshots, sends and replies on this page all take the next number.
+  let lastSeq = 0;
+  const nextSeq = () => ++lastSeq;
 
   // The renderer's ember brightness is on the card's 0..5 scale.
   function rendererModel(m) {
@@ -54,23 +60,42 @@
       this._setTimeout = this.opts.setTimeout || ((f, ms) => setTimeout(f, ms));
       this._clearTimeout = this.opts.clearTimeout || ((t) => clearTimeout(t));
       this.server = null;
+      this._snapSeq = 0; // when the request behind `server` started (nextSeq)
       this._pending = {};
       this._timers = {};
       this.panel = null;
     }
 
-    setServer(model) {
+    /** A snapshot from the server; `seq` is nextSeq() taken when its request started. A snapshot
+     *  whose request started before the one already shown is older, and is dropped. */
+    setServer(model, seq) {
+      if (seq == null) seq = nextSeq();
+      if (seq < this._snapSeq) return false;
+      this._snapSeq = seq;
       this.server = model;
+      return true;
     }
 
     model() {
       const m = Object.assign({}, this.server || { available: false, power: false });
       const now = this.opts.now();
       for (const [k, p] of Object.entries(this._pending)) {
+        if (now > p.until) {
+          delete this._pending[k];
+          continue;
+        }
+        // Until the write is acknowledged, and for any snapshot requested before that, the
+        // server can't have it yet: show the newest intent whatever the snapshot says.
+        if (p.acked == null || this._snapSeq < p.acked) {
+          m[k] = p.value;
+          continue;
+        }
         // A pending value only hides a server value from before it was set; any other server
         // value is a newer change made elsewhere (the Napoleon app, the remote) and wins.
+        // Limit: a change elsewhere *back to* a value from before the write (e.g. Off again)
+        // looks like a lagging read, so it shows only when the pending value expires.
         const stale = p.stale.some((v) => sameVal(m[k], v));
-        if (now > p.until || sameVal(m[k], p.value) || !stale) delete this._pending[k];
+        if (sameVal(m[k], p.value) || !stale) delete this._pending[k];
         else m[k] = p.value;
       }
       if (!m.power) m.heater = 0;
@@ -85,6 +110,8 @@
         value,
         until: this.opts.now() + PENDING_MS,
         stale: stale.filter((v) => !sameVal(v, value)),
+        req: null, // nextSeq() when sent
+        acked: null, // nextSeq() when the server acknowledged it
       };
     }
 
@@ -93,23 +120,40 @@
       this._timers[key] = this._setTimeout(fn, ms);
     }
 
-    _call(action, value) {
+    /** Send one action. `keys` are the pending fields it carries: their newest unsent values
+     *  are tagged with this request, so its reply or failure touches only those. */
+    _call(action, value, keys) {
+      const seq = nextSeq();
+      const mine = [];
+      for (const k of keys) {
+        const rec = this._pending[k];
+        if (rec && rec.req == null) {
+          rec.req = seq;
+          rec.until = this.opts.now() + IN_FLIGHT_MS + PENDING_MS;
+          mine.push([k, rec]);
+        }
+      }
       let p;
       try {
         p = Promise.resolve(this.send(action, value));
       } catch (e) {
         p = Promise.reject(e);
       }
-      return p
-        .then((fp) => {
-          if (fp && fp.model) this.setServer(fp.model);
+      return p.then(
+        (fp) => {
+          const acked = nextSeq();
+          const until = this.opts.now() + PENDING_MS;
+          for (const [, rec] of mine) Object.assign(rec, { acked, until });
+          if (fp && fp.model) this.setServer(fp.model, seq);
           this.opts.onChange();
-        })
-        .catch((err) => {
-          this._pending = {};
+        },
+        (err) => {
+          // Roll back only this request's values; a newer intent for the same field stays.
+          for (const [k, rec] of mine) if (this._pending[k] === rec) delete this._pending[k];
           this.opts.onChange();
           this.opts.onError(err && err.message ? err.message : String(err));
-        });
+        },
+      );
     }
 
     act(action, value) {
@@ -118,58 +162,58 @@
         case "power":
           this._optimistic("power", !m.power);
           if (m.power) this.panel = null;
-          this._call("power", !m.power);
+          this._call("power", !m.power, ["power"]);
           break;
         case "heater":
           this._optimistic("heater", value);
           if (value && !m.power) this._optimistic("power", true);
-          this._call("heater", value);
+          this._call("heater", value, ["heater", "power"]);
           break;
         case "temp": {
           const base = m.setpoint == null ? m.minT : m.setpoint;
           const next = clamp(base + value * m.stepT, m.minT, m.maxT);
           this._optimistic("setpoint", next);
-          this._debounced("temp", () => this._call("temp", next), 700);
+          this._debounced("temp", () => this._call("temp", next, ["setpoint"]), 700);
           break;
         }
         case "flame_speed":
         case "orange":
         case "yellow":
           this._optimistic(action, value);
-          this._debounced(action, () => this._call(action, value));
+          this._debounced(action, () => this._call(action, value, [action]));
           break;
         case "ember_bri":
           this._optimistic("ember_bri", value);
           this._optimistic("ember_on", value > 0);
           if (value > 0 && !m.power) this._optimistic("power", true);
-          this._debounced("ember", () => this._call("ember_bri", value));
+          this._debounced("ember", () => this._call("ember_bri", value, ["ember_bri", "ember_on", "power"]));
           break;
         case "ember_rgb":
           this._optimistic("ember_rgb", value);
-          this._debounced("ember_rgb", () => this._call("ember_rgb", value));
+          this._debounced("ember_rgb", () => this._call("ember_rgb", value, ["ember_rgb"]));
           break;
         case "top_on":
           this._optimistic("top_on", value);
           if (value && !m.power) this._optimistic("power", true);
-          this._call("top_on", value);
+          this._call("top_on", value, ["top_on", "power"]);
           break;
         case "top_rgb":
           this._optimistic("top_rgb", value);
           this._optimistic("top_on", true);
-          this._debounced("top_rgb", () => this._call("top_rgb", value));
+          this._debounced("top_rgb", () => this._call("top_rgb", value, ["top_rgb", "top_on"]));
           break;
         case "eco":
         case "boost":
         case "ember_cycle":
         case "top_cycle":
           this._optimistic(action, value);
-          this._call(action, value);
+          this._call(action, value, [action]);
           break;
         case "favourite":
           // The server powers the fireplace on first if needed.
           this._optimistic("favourite", value);
           if (!m.power) this._optimistic("power", true);
-          this._call("favourite", value);
+          this._call("favourite", value, ["favourite", "power"]);
           break;
         case "look": {
           // value is a saved look {id, name, look}; the server sets whatever differs.
@@ -178,7 +222,7 @@
           this._optimistic("ember_on", l.ember_bri > 0);
           this._optimistic("top_on", !!(l.top_rgb && l.top_rgb.some((c) => c > 0)));
           if (!m.power) this._optimistic("power", true);
-          this._call("look", value.id);
+          this._call("look", value.id, LOOK_KEYS.concat(["ember_on", "top_on", "power"]));
           break;
         }
         default:
@@ -201,7 +245,7 @@
     });
   }
 
-  const api = { CardState, PENDING_MS, EMBER_MAX, PRESETS, SWATCHES, MEDIA, LOOK_KEYS, clamp, hexToRgb, rgbToHex,
+  const api = { CardState, PENDING_MS, IN_FLIGHT_MS, nextSeq, EMBER_MAX, PRESETS, SWATCHES, MEDIA, LOOK_KEYS, clamp, hexToRgb, rgbToHex,
     sameVal, rendererModel, statusText, lookMatches };
   root.FireplaceCore = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;

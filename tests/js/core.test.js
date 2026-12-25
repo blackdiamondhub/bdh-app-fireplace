@@ -15,9 +15,10 @@ function model(over) {
 
 // A CardState with a fake clock/timers and a recording send().
 function harness(serverModel, opts) {
-  const h = { now: 1000, timers: [], sent: [], errors: [], changes: 0, fail: null };
+  const h = { now: 1000, timers: [], sent: [], errors: [], changes: 0, fail: null, open: [] };
   h.card = new core.CardState((action, value) => {
     h.sent.push([action, value]);
+    if (opts && opts.defer) return new Promise((resolve, reject) => h.open.push({ action, value, resolve, reject }));
     if (h.fail) return Promise.reject(new Error(h.fail));
     return Promise.resolve(opts && opts.reply ? { model: opts.reply(action, value) } : null);
   }, {
@@ -81,6 +82,7 @@ test('power toggles optimistically and closes the open panel', async () => {
   assert.equal(h.card.model().power, false);
   assert.equal(h.card.panel, null);
   assert.deepEqual(h.sent, [['power', false]]);
+  await h.flush(); // acknowledged
   // A stale poll still saying "on" doesn't flip it back...
   h.card.setServer(model({ power: true }));
   assert.equal(h.card.model().power, false);
@@ -89,9 +91,10 @@ test('power toggles optimistically and closes the open panel', async () => {
   assert.equal(h.card.model().power, true);
 });
 
-test('pending clears as soon as the server agrees', () => {
+test('pending clears as soon as the server agrees', async () => {
   const h = harness();
   h.card.act('eco', true);
+  await h.flush(); // acknowledged
   h.card.setServer(model({ eco: true }));
   assert.equal(h.card.model().eco, true);
   // Changed elsewhere afterwards: the new server value shows right away.
@@ -237,11 +240,16 @@ const OUTSIDE = [
 ];
 
 for (const [action, value, key, before, outside] of OUTSIDE) {
-  test(`pending ${key} hides a lagging poll but not a newer outside change`, () => {
+  test(`pending ${key} hides a lagging poll but not a newer outside change`, async () => {
     const h = harness({ [key]: before });
     h.card.act(action, value);
     const shown = h.card.model()[key];
     assert.notDeepEqual(shown, before);
+    // In flight, nothing the server says can have the write yet.
+    h.card.setServer(model({ [key]: outside }));
+    assert.deepEqual(h.card.model()[key], shown);
+    h.advance(700); // debounced actions send now
+    await h.flush(); // acknowledged
     // The server still shows the value from before the write: the write is in flight.
     h.card.setServer(model({ [key]: before }));
     assert.deepEqual(h.card.model()[key], shown);
@@ -270,5 +278,68 @@ test('the heater turned on in the Napoleon app shows on the next poll', () => {
   const h = harness({ heater: 0 });
   assert.equal(h.card.model().heater, 0);
   h.card.setServer(model({ heater: 1 }));
+  assert.equal(h.card.model().heater, 1);
+});
+
+// Overlapping requests (review of #10): replies and polls can come back in any order; only the
+// newest intent and the newest snapshot count, and a failure rolls back only its own action.
+function deferred(serverModel) {
+  const h = harness(serverModel, { defer: true });
+  h.reply = (i, over) => { h.open[i].resolve({ model: model(over) }); return h.flush(); };
+  h.reject = (i, msg) => { h.open[i].reject(new Error(msg)); return h.flush(); };
+  return h;
+}
+
+test('an older Low failing does not clear a pending High', async () => {
+  const h = deferred({ heater: 0 });
+  h.card.act('heater', 1);
+  h.card.act('heater', 2);
+  await h.reject(0, 'Low failed');
+  assert.equal(h.card.model().heater, 2);
+  assert.deepEqual(h.errors, ['Low failed']);
+  await h.reply(1, { heater: 2 });
+  assert.equal(h.card.model().heater, 2);
+});
+
+test('a failure rolls back only its own action', async () => {
+  const h = deferred({ heater: 0, eco: false });
+  h.card.act('eco', true);
+  h.card.act('heater', 2);
+  await h.reject(1, 'High failed');
+  assert.deepEqual([h.card.model().heater, h.card.model().eco], [0, true]);
+});
+
+test('a late Low reply does not overwrite an acknowledged High', async () => {
+  const h = deferred({ heater: 0 });
+  h.card.act('heater', 1);
+  h.card.act('heater', 2);
+  await h.reply(1, { heater: 2 });
+  await h.reply(0, { heater: 1 }); // Low's reply, read before High landed
+  assert.equal(h.card.model().heater, 2);
+  h.advance(core.PENDING_MS + 1);
+  assert.equal(h.card.model().heater, 2);
+});
+
+test('Off, Low, Off: a delayed Low echo does not bring Low back', async () => {
+  const h = deferred({ heater: 0 });
+  h.card.act('heater', 1);
+  h.card.act('heater', 0);
+  h.card.setServer(model({ heater: 0 })); // a poll from before the writes
+  assert.equal(h.card.model().heater, 0);
+  await h.reply(0, { heater: 1 }); // Low's echo
+  assert.equal(h.card.model().heater, 0);
+  await h.reply(1, { heater: 0 });
+  assert.equal(h.card.model().heater, 0);
+  h.advance(core.PENDING_MS + 1);
+  assert.equal(h.card.model().heater, 0);
+});
+
+test('a poll that started before a newer snapshot is dropped', async () => {
+  const h = deferred({ heater: 0 });
+  const early = core.nextSeq(); // a poll goes out
+  h.card.act('heater', 1);
+  await h.reply(0, { heater: 1 });
+  assert.equal(h.card.setServer(model({ heater: 0 }), early), false); // it comes back late
+  h.advance(core.PENDING_MS + 1);
   assert.equal(h.card.model().heater, 1);
 });
