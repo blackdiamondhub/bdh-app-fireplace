@@ -10,6 +10,11 @@
 - The heater's mode is read from all four properties, so Fan only, Low, High and Boost made in the
   Napoleon app show correctly. Off turns off whichever mode is on. Eco and Boost are heater modes,
   not extra switches: turning one on replaces the others.
+- The page tracks a change you just made on the heater's mode, not on the Off / Low / High
+  buttons: Fan only or Boost set in the Napoleon app while your Low is in flight shows at once,
+  and Off lights only when the heat is off (Fan only and Boost light no button).
+- Pins pynapoleon 0.0.6: 0.0.7 changes how the thermostat setpoint is read and written.
+
 ## 1.2.0b7
 
 - Changes made outside the app (the Napoleon app, the remote) show on the next poll. The heater

@@ -43,6 +43,20 @@
     return Object.assign({}, m, { ember_bri: ((m.ember_bri || 0) * 5) / (m.ember_max || EMBER_MAX) });
   }
 
+  // The heater is one mode (service.HEAT_MODES) read from several properties. The page's
+  // heater / eco / boost fields all follow it, so a pending change is tracked on the mode:
+  // Fan only or Boost set elsewhere is a different mode, never "Off".
+  const HEATER_HEAT = { 0: "off", 1: "low", 2: "high" };
+  const HEAT_HEATER = { low: 1, high: 2 };
+  function heatFields(heat) {
+    return { heater: HEAT_HEATER[heat] || 0, eco: heat === "low", boost: heat === "boost" };
+  }
+  /** Which Off / Low / High button is lit: none for Fan only or Boost. */
+  function heaterButton(m) {
+    if (m.heat === "off") return 0;
+    return HEAT_HEATER[m.heat] || null;
+  }
+
   function statusText(m) {
     if (!m.available) return "Unavailable";
     if (!m.power) return "Off";
@@ -106,7 +120,8 @@
         if (p.stale.some((v) => sameVal(m[k], v))) m[k] = p.value;
         else delete this._pending[k];
       }
-      if (!m.power) m.heater = 0;
+      if (!m.power) m.heat = "off";
+      if (m.heat !== undefined) Object.assign(m, heatFields(m.heat));
       return m;
     }
 
@@ -120,6 +135,7 @@
         stale: stale.filter((v) => !sameVal(v, value)),
         req: null, // nextSeq() when sent
         acked: null, // set on the reply: snapshots from this seq on have the write
+        prev, // the intent this one replaced; it comes back if this one fails while that's in flight
       };
     }
 
@@ -159,7 +175,17 @@
         },
         (err) => {
           // Roll back only this request's values; a newer intent for the same field stays.
-          for (const [k, rec] of mine) if (this._pending[k] === rec) delete this._pending[k];
+          // If it replaced an earlier intent that is still in flight (Low, then High that
+          // failed), the earlier one shows again.
+          const now = this.opts.now();
+          for (const [k, rec] of mine) {
+            rec.failed = true;
+            if (this._pending[k] !== rec) continue;
+            let back = rec.prev;
+            while (back && (back.failed || now > back.until)) back = back.prev;
+            if (back) this._pending[k] = back;
+            else delete this._pending[k];
+          }
           this.opts.onChange();
           this.opts.onError(err && err.message ? err.message : String(err));
         },
@@ -175,10 +201,22 @@
           this._call("power", !m.power, ["power"]);
           break;
         case "heater":
-          this._optimistic("heater", value);
-          if (value && !m.power) this._optimistic("power", true);
-          this._call("heater", value, ["heater", "power"]);
+        case "eco":
+        case "boost": {
+          // All three change the one heater mode (the server writes one property and the
+          // fireplace turns the others off). Turning Eco or Boost off is Off only when that's
+          // the mode showing, as on the server.
+          let want;
+          if (action === "heater") want = HEATER_HEAT[value];
+          else {
+            const mode = action === "eco" ? "low" : "boost";
+            want = value ? mode : m.heat === mode ? "off" : m.heat;
+          }
+          if (want !== undefined && want !== m.heat) this._optimistic("heat", want);
+          if (want && want !== "off" && !m.power) this._optimistic("power", true);
+          this._call(action, value, ["heat", "power"]);
           break;
+        }
         case "temp": {
           const base = m.setpoint == null ? m.minT : m.setpoint;
           // The fireplace can report a setpoint past what can be written (24 °C set on the
@@ -216,8 +254,6 @@
           this._optimistic("top_on", true);
           this._debounced("top_rgb", () => this._call("top_rgb", value, ["top_rgb", "top_on"]));
           break;
-        case "eco":
-        case "boost":
         case "ember_cycle":
         case "top_cycle":
           this._optimistic(action, value);
@@ -260,7 +296,7 @@
   }
 
   const api = { CardState, PENDING_MS, IN_FLIGHT_MS, nextSeq, EMBER_MAX, PRESETS, SWATCHES, MEDIA, LOOK_KEYS, clamp, hexToRgb, rgbToHex,
-    sameVal, rendererModel, statusText, lookMatches };
+    sameVal, rendererModel, statusText, lookMatches, heatFields, heaterButton };
   root.FireplaceCore = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof window !== "undefined" ? window : globalThis);

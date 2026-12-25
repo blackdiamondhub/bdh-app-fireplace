@@ -5,12 +5,23 @@ const assert = require('node:assert/strict');
 const core = require('../../fireplace/static/fireplace/fireplace-core.js');
 const { targetsFromModel } = require('../../fireplace/static/fireplace/flames.js');
 
+// The server sends the heater mode (`heat`) and the fields it derives. A test may give either.
 function model(over) {
+  over = Object.assign({}, over || {});
+  let heat = over.heat;
+  if (heat === undefined) {
+    if (over.boost) heat = 'boost';
+    else if (over.eco) heat = 'low';
+    else if ('heater' in over) heat = { 0: 'off', 1: 'low', 2: 'high' }[over.heater];
+    else if ('eco' in over || 'boost' in over) heat = 'off';
+    else heat = 'low';
+  }
+  delete over.heater; delete over.eco; delete over.boost;
   return Object.assign({
-    available: true, power: true, heater: 1, setpoint: 21, minT: 18, maxT: 23, stepT: 1,
+    available: true, power: true, setpoint: 21, minT: 18, maxT: 23, stepT: 1,
     flame_speed: 3, orange: 2, yellow: 2, ember_on: true, ember_bri: 4, ember_max: 4, ember_rgb: [255, 90, 30],
-    top_on: false, top_rgb: [0, 0, 0], favourite: null, eco: false, boost: false, ember_cycle: false, top_cycle: false,
-  }, over || {});
+    top_on: false, top_rgb: [0, 0, 0], favourite: null, ember_cycle: false, top_cycle: false,
+  }, { heat }, core.heatFields(heat), over);
 }
 
 // A CardState with a fake clock/timers and a recording send().
@@ -168,7 +179,7 @@ test('heater on powers on; immediate actions are sent at once', () => {
 });
 
 test('a failed action rolls back and reports the error', async () => {
-  const h = harness();
+  const h = harness({ heater: 0 }); // heater off, so Eco is a change
   h.fail = 'Turn the fireplace on first';
   h.card.act('eco', true);
   assert.equal(h.card.model().eco, true);
@@ -234,8 +245,8 @@ const OUTSIDE = [
   ['ember_bri', 1, 'ember_bri', 4, 3],
   ['ember_rgb', [1, 2, 3], 'ember_rgb', [255, 90, 30], [9, 9, 9]],
   ['top_rgb', [4, 5, 6], 'top_rgb', [0, 0, 0], [7, 7, 7]],
-  ['eco', true, 'eco', false, null],
-  ['boost', true, 'boost', false, null],
+  ['eco', true, 'heat', 'off', 'high'],
+  ['boost', true, 'heat', 'off', 'fan'],
   ['ember_cycle', true, 'ember_cycle', false, null],
   ['top_cycle', true, 'top_cycle', false, null],
   ['favourite', 'summerday', 'favourite', null, 'partytime'],
@@ -299,11 +310,57 @@ test('an older Low failing does not clear a pending High', async () => {
 });
 
 test('a failure rolls back only its own action', async () => {
-  const h = deferred({ heater: 0, eco: false });
+  const h = deferred({ heater: 0, flame_speed: 3 });
+  h.card.act('flame_speed', 5);
+  h.advance(400);
+  h.card.act('heater', 2);
+  await h.reject(1, 'High failed');
+  assert.deepEqual([h.card.model().heater, h.card.model().flame_speed], [0, 5]);
+});
+
+test('a failed High brings back the Low still in flight, not Off', async () => {
+  const h = deferred({ heater: 0 });
   h.card.act('eco', true);
   h.card.act('heater', 2);
   await h.reject(1, 'High failed');
-  assert.deepEqual([h.card.model().heater, h.card.model().eco], [0, true]);
+  assert.deepEqual([h.card.model().heat, h.card.model().eco], ['low', true]);
+});
+
+// Review of 1.2.0b8: Fan only and Boost aren't Off. Each mode set elsewhere shows as itself,
+// also while a Low of ours is pending, and the Off button lights only when the heat is off.
+for (const outside of ['fan', 'boost', 'high']) {
+  test(`pending Low does not hide ${outside} set in the Napoleon app`, async () => {
+    const h = deferred({ heater: 0 });
+    h.card.act('heater', 1);
+    assert.equal(h.card.model().heat, 'low');
+    h.card.setServer(model({ heat: 'off' })); // lagging
+    assert.equal(h.card.model().heat, 'low');
+    h.card.setServer(model({ heat: outside }));
+    const m = h.card.model();
+    assert.equal(m.heat, outside);
+    assert.notEqual(core.heaterButton(m), 0);
+    await h.reply(0, { heat: outside });
+    assert.equal(h.card.model().heat, outside);
+  });
+}
+
+test('the Off button lights only when the heat is off', () => {
+  assert.equal(core.heaterButton(model({ heat: 'off' })), 0);
+  assert.equal(core.heaterButton(model({ heat: 'low' })), 1);
+  assert.equal(core.heaterButton(model({ heat: 'high' })), 2);
+  assert.equal(core.heaterButton(model({ heat: 'fan' })), null);
+  assert.equal(core.heaterButton(model({ heat: 'boost' })), null);
+  const h = harness({ heat: 'boost' });
+  assert.equal(core.heaterButton(h.card.model()), null);
+  assert.equal(core.heaterButton(harness({ heat: 'fan', power: false }).card.model()), 0);
+});
+
+test('Eco off while Boost is showing leaves Boost', () => {
+  const h = harness({ heat: 'boost' });
+  h.card.act('eco', false);
+  assert.equal(h.card.model().heat, 'boost');
+  h.card.act('boost', false);
+  assert.equal(h.card.model().heat, 'off');
 });
 
 test('a late Low reply does not overwrite an acknowledged High', async () => {

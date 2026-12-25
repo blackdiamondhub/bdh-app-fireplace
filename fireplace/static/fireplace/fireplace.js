@@ -4,7 +4,7 @@
  */
 (function () {
   "use strict";
-  const { CardState, nextSeq, PRESETS, SWATCHES, MEDIA, hexToRgb, rgbToHex, rendererModel, statusText, lookMatches } =
+  const { CardState, nextSeq, PRESETS, SWATCHES, MEDIA, hexToRgb, rgbToHex, rendererModel, statusText, lookMatches, heaterButton } =
     window.FireplaceCore;
 
   const root = document.getElementById("fp");
@@ -282,7 +282,7 @@
 
     cardEl.querySelectorAll(".fp-puck").forEach((b) => b.classList.toggle("fp-sel", b.dataset.p === card.panel));
     cardEl.querySelectorAll(".fp-panel").forEach((p) => p.classList.toggle("fp-open", p.dataset.panel === card.panel));
-    cardEl.querySelectorAll("[data-heater]").forEach((b) => b.classList.toggle("fp-act", +b.dataset.heater === m.heater));
+    cardEl.querySelectorAll("[data-heater]").forEach((b) => b.classList.toggle("fp-act", +b.dataset.heater === heaterButton(m)));
     ui.tv.textContent = m.setpoint == null ? "–" : `${m.setpoint}°C`;
     cardEl.querySelectorAll("[data-flag]").forEach((i) => (i.checked = !!m[i.dataset.flag]));
     cardEl.querySelectorAll("[data-set]").forEach((i) => {

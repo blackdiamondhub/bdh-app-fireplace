@@ -1336,6 +1336,9 @@ class RawClient(FakeClient):
 # action, value, wire, raw set outside BDH while the write is pending, model key, what must show
 PENDING_CASES = [
     ("heater", 1, "heater", 2, "heat", "high"),
+    # Review of 1.2.0b8: Fan only and Boost set elsewhere during a pending Low aren't "Off".
+    ("heater", 1, "heater", 1, "heat", "fan"),
+    ("heater", 1, "boost_mode", 1, "heat", "boost"),
     ("heater", 2, "eco_mode", 1, "heat", "low"),
     ("eco", True, "heater", 1, "heat", "fan"),
     ("boost", True, "heater", 2, "heat", "high"),
