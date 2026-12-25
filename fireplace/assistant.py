@@ -107,8 +107,9 @@ def tools(mode=None):
              modes=ALL_MODES),
         Tool(SET_HEAT, "Fireplace heat",
              "Set the fireplace heater: a level (fan only: blower, no heat; low: half heat; high: full "
-             "heat; boost: full heat, extra blower for 30 min), the thermostat with a target room "
-             f"temperature ({service.MIN_T}-{service.MAX_T} °C), or off. Any heat turns the fireplace on.",
+             "heat; boost: full heat with extra blower), the thermostat with a target room "
+             f"temperature ({service.MIN_T}-{service.MAX_T} °C), or off. Give either heater or "
+             "temperature, not both. Any heat turns the fireplace on.",
              params=_params({
                  "heater": {"type": "string", "enum": list(HEATER), "description": "Heater level, or off"},
                  "temperature": level(service.MIN_T, service.MAX_T,
@@ -324,8 +325,11 @@ def _set_power(data, args):
 def _set_heat(data, args):
     f = _one(data, args)
     many = len(data["fireplaces"]) > 1
+    if "temperature" in args and "heater" in args:
+        # A target is the thermostat, which turns heat on; with "off" (or a level) alongside
+        # it, what was meant is unclear, so nothing is written.
+        raise ToolError("Give a heater setting or a thermostat temperature, not both.")
     if "temperature" in args:
-        # A target means the thermostat (it replaces a level given alongside it).
         steps = [("temp", args["temperature"])]
     elif "heater" in args:
         steps = [("heat", HEATER[args["heater"]])]

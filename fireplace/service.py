@@ -124,6 +124,9 @@ class _Pending:
     until: float
     stale: frozenset  # values a lagging read may still show: before this write, or older writes
     after: int | None = None  # reads that start at or after this seq saw the write; None = in flight
+    # ``heat`` only: per heater property, the values it may show while the fireplace is still
+    # switching (from before the write, or the write's own). See _switching.
+    allowed: dict | None = None
 
 
 _lock = threading.RLock()
@@ -319,6 +322,14 @@ def _effective(entry: Entry):
     late echo of an earlier write can't show. Limit: an outside change *back*
     to one of those older values (say Off, just after Low here) looks like lag
     and stays hidden until the write expires (``PENDING_S`` after it landed).
+
+    The heater mode is several properties, and the fireplace switches them
+    one at a time: thermostat to Low can read as Off (set_temperature cleared,
+    eco_mode not yet set) or as both. A read where every heater property still
+    has its value from before the write or the write's own is the fireplace
+    switching, not an outside change, and is hidden while the write is in
+    flight. Limit: an outside Off made then looks the same; it shows from the
+    first read after the write landed (the reply's own read on).
     """
     now = cloud.clock()
     state = entry.state
@@ -334,11 +345,44 @@ def _effective(entry: Entry):
         elif polled == rec.value:
             if landed:
                 del pend[field]
-        elif polled in rec.stale:
+        elif polled in rec.stale or (not landed and _switching(state, rec)):
             over.update(_put(field, rec.value))
         else:
             del pend[field]  # changed outside this app: that wins
     return dataclasses.replace(state, **over) if over else state
+
+
+#: The properties the heater mode is read from.
+HEAT_PROPS = ("heater", "eco_mode", "boost_mode", "thermostat_on", "setpoint_c")
+
+
+def _heat_props(state) -> dict:
+    """The heater properties of ``state``, normalised for comparing."""
+    thermo = bool(getattr(state, "thermostat_on", None))
+    return {"heater": int(state.heater or 0), "eco_mode": bool(state.eco_mode),
+            "boost_mode": bool(state.boost_mode), "thermostat_on": thermo,
+            "setpoint_c": state.setpoint_c if thermo else None}
+
+
+def _allowed(before_state, new, prev: "_Pending | None") -> dict:
+    """Per heater property: its value before a write to ``heat`` (and before earlier pending
+    writes), and the value the write sets."""
+    before = _heat_props(before_state)
+    after = _heat_props(dataclasses.replace(before_state, **_put("heat", new)))
+    allowed = {p: {before[p], after[p]} for p in HEAT_PROPS}
+    if prev is not None and prev.allowed:
+        for p in HEAT_PROPS:
+            allowed[p] |= prev.allowed[p]
+    return allowed
+
+
+def _switching(state, rec: _Pending) -> bool:
+    """Is ``state`` the fireplace part-way through the pending heat change (each property
+    either not changed yet or already changed), rather than a mode set elsewhere?"""
+    if not rec.allowed:
+        return False
+    props = _heat_props(state)
+    return all(props[p] in rec.allowed[p] for p in HEAT_PROPS)
 
 
 def heat_of(state) -> str:
@@ -633,12 +677,14 @@ def delete_look(look_id, guest: bool = False) -> list[dict]:
     return looks(guest)
 
 
-def plan(state, action, value) -> list[tuple[str, object, str, object]]:
+def plan(state, action, value, reported=None) -> list[tuple[str, object, str, object]]:
     """The pynapoleon calls for ``action``: ``[(setter, arg, state_field, new_value)]``.
 
     Mirrors hass-napoleon: power is a master switch and the fireplace drops
     other writes while it's off, so "turn something on" actions power it on
-    first and plain setting changes are refused until it's on.
+    first and plain setting changes are refused until it's on. ``state`` is
+    what the page shows (pending writes laid over the cloud); ``reported`` is
+    what the cloud last read, which heater Off also clears.
     """
     on = bool(state.power)
     power_on = [] if on else [("set_power", True, "power", True)]
@@ -663,7 +709,7 @@ def plan(state, action, value) -> list[tuple[str, object, str, object]]:
         else:
             # Turning Eco or Boost off is Off, but only when that's the mode showing.
             want = "off" if cur == ("low" if action == "eco" else "boost") else cur
-        return _heat_steps(state, on, cur, want)
+        return _heat_steps(state, on, cur, want, reported)
     if action in LEVELS:
         need_on()
         field, setter, _ = LEVELS[action]
@@ -724,7 +770,7 @@ HEAT_WRITE = {
 NO_ARG = object()
 
 
-def _heat_steps(state, on, cur, want):
+def _heat_steps(state, on, cur, want, reported=None):
     """Steps to change the heater from mode ``cur`` to ``want`` (all recorded as field ``heat``).
 
     One property per change; the fireplace turns the other modes off itself
@@ -733,15 +779,23 @@ def _heat_steps(state, on, cur, want):
         return []
     if want == "off":
         # Off is the active property back to 0 (each one that's set, if the
-        # fireplace reports more than one for a moment).
+        # fireplace reports more than one for a moment). Which ones comes from
+        # what the cloud reports, not only from what the page shows: with the
+        # thermostat on and a Low still in flight, the page shows Low but the
+        # thermostat is what's running. A pending mode is cleared too, in case
+        # it landed and hasn't been read yet.
+        sources = [s for s in (reported, state) if s is not None]
+
+        def any_set(get):
+            return any(get(s) for s in sources)
         steps = []
-        if getattr(state, "thermostat_on", None):
+        if any_set(lambda s: getattr(s, "thermostat_on", None)):
             steps.append(("set_thermostat_off", NO_ARG, "heat", "off"))
-        if state.boost_mode:
+        if any_set(lambda s: s.boost_mode):
             steps.append(("set_boost_mode", False, "heat", "off"))
-        if state.eco_mode:
+        if any_set(lambda s: s.eco_mode):
             steps.append(("set_eco_mode", False, "heat", "off"))
-        if state.heater:
+        if any_set(lambda s: s.heater):
             steps.append(("set_heater", 0, "heat", "off"))
         return steps
     c = thermo_c(want)
@@ -772,7 +826,7 @@ def act(dsn, action, value) -> dict:
     entry = _entry(dsn)
     with _lock:
         entry = _entries.get(dsn) or entry
-        steps = plan(_effective(entry), action, value)
+        steps = plan(_effective(entry), action, value, reported=entry.state)
         if not steps:
             return _shape(entry)
         # Record the write as it's issued, in issue order: a slower, older
@@ -788,7 +842,8 @@ def act(dsn, action, value) -> dict:
             if prev is not None:
                 stale |= prev.stale | {prev.value}
             stale.discard(new)
-            pend[field] = mine[field] = _Pending(new, in_flight, frozenset(stale))
+            allowed = _allowed(entry.state, new, prev) if field == "heat" else None
+            pend[field] = mine[field] = _Pending(new, in_flight, frozenset(stale), allowed=allowed)
 
     async def run(client):
         fp = await _fireplace(client, dsn)

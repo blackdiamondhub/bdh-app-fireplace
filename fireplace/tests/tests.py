@@ -418,6 +418,31 @@ class ActionTests(Fresh, SimpleTestCase):
         service.state(max_age=0)
         self.assertEqual(self.act("heat", "off"), [("set_eco_mode", False), ("set_heater", 0)])
 
+    def test_off_clears_what_the_fireplace_reports_not_only_the_pending_mode(self):
+        """Thermostat on, Low sent but not read back yet: the page shows Low, the fireplace still
+        runs the thermostat. Off must turn the thermostat off (and Low, in case it landed)."""
+        self.act("temp", 20)
+        self.tick(service.PENDING_S + 1)
+        service.state(max_age=0)
+        self.living.lag = True  # writes don't show up in reads yet
+        self.act("heat", "low")
+        self.assertEqual(self.fp()["model"]["heat"], "low")
+        self.assertEqual(self.act("heat", "off"), [("set_thermostat_off",), ("set_eco_mode", False)])
+
+    def test_off_after_a_failed_switch_clears_what_is_running(self):
+        self.act("temp", 20)
+        self.tick(service.PENDING_S + 1)
+        service.state(max_age=0)
+
+        async def boom(value):
+            raise OSError("cloud said no")
+        self.living.set_eco_mode = boom
+        with self.assertRaises(cloud.CloudError):
+            service.act(LIVING, "heat", "low")
+        del self.living.set_eco_mode
+        self.assertEqual(self.fp()["model"]["heat"], "thermo:20")
+        self.assertEqual(self.act("heat", "off"), [("set_thermostat_off",)])
+
     def test_units_follow_the_hub(self):
         from unittest import mock
 
@@ -1034,14 +1059,19 @@ class AssistantTests(Fresh, TestCase):
             ({"heater": "fan only"}, "heater fan only", [("set_heater", 1)]),
             ({"heater": "boost"}, "heater boost", [("set_boost_mode", True)]),
             ({"temperature": 22}, "heater on the thermostat, set to 22°C", [("set_setpoint_c", 22)]),
-            # A target means the thermostat, even with a level alongside it.
-            ({"heater": "high", "temperature": 27}, "heater on the thermostat, set to 27°C", [("set_setpoint_c", 27)]),
             ({"heater": "off"}, "heater off", [("set_thermostat_off",)]),
         ]
         for args, said, calls in cases:
             with self.subTest(args=args):
                 self.assertEqual(self.ok("set_heat", {**living, **args}), f"The Living Room fireplace: {said}.")
                 self.assertEqual(self.living.calls, calls)
+        # Off (or a level) with a temperature is ambiguous, and Off must never turn heat on:
+        # nothing is written.
+        for heater in assistant.HEATER:
+            with self.subTest(heater=heater, temperature=22):
+                self.assertEqual(self.error("set_heat", {**living, "heater": heater, "temperature": 22}),
+                                 "Give a heater setting or a thermostat temperature, not both.")
+                self.assertEqual(self.living.calls, [])
         # Any heat turns an off fireplace on.
         self.assertEqual(self.ok("set_heat", {"fireplace": "Den", "temperature": 18}),
                          "The Den fireplace: heater on the thermostat, set to 18°C.")
@@ -1731,6 +1761,71 @@ class OverlapTests(Fresh, SimpleTestCase):
         self.assertEqual(self.heater(), "high")
         self.tick(1)
         self.assertEqual(self.heater(poll=True), "high")
+
+    # The fireplace switches its heater properties one at a time, and reads in between show a
+    # mix: thermostat -> Low can read as Off (set_temperature cleared first) or as both set.
+    # That's the fireplace cancelling the old mode, not a change made elsewhere.
+    def switch_with_reads_between(self, start, action, value, mixes, end):
+        self.living.cloud = lit_state(**start)
+        self.tick(service.PENDING_S + 1)
+        service.state(max_age=0)
+        setter = {"heat": {"low": "set_eco_mode", "boost": "set_boost_mode", "high": "set_heater",
+                           "fan": "set_heater"}, "temp": {}}[action].get(value, "set_setpoint_c")
+        held, release = self.hold(setter, lambda v: True)
+        t, out = self.background(service.act, LIVING, action, value)
+        self.assertTrue(held.wait(10))
+        shown = []
+        for mix in mixes:
+            self.living.cloud = lit_state(**mix)
+            self.tick(1)
+            shown.append(self.heater(poll=True))
+        self.living.cloud = lit_state(**end)
+        release.set()
+        t.join(10)
+        self.assertNotIn("error", out)
+        return shown
+
+    def test_thermostat_to_low_reads_in_between_keep_low(self):
+        shown = self.switch_with_reads_between(
+            {"setpoint_c": 20}, "heat", "low",
+            [{}, {"setpoint_c": 20, "eco_mode": True}, {"eco_mode": True}], {"eco_mode": True})
+        self.assertEqual(shown, ["low", "low", "low"])
+        self.assertEqual(self.heater(), "low")
+
+    def test_low_to_thermostat_reads_in_between_keep_the_thermostat(self):
+        shown = self.switch_with_reads_between(
+            {"eco_mode": True}, "temp", 22,
+            [{}, {"eco_mode": True, "setpoint_c": 22}], {"setpoint_c": 22})
+        self.assertEqual(shown, ["thermo:22", "thermo:22"])
+
+    def test_high_to_boost_reads_in_between_keep_boost(self):
+        # Recorded live: Boost sets heater 2 -> 0 about a second after boost_mode=1.
+        shown = self.switch_with_reads_between(
+            {"heater": 2}, "heat", "boost", [{}, {"heater": 2, "boost_mode": True}], {"boost_mode": True})
+        self.assertEqual(shown, ["boost", "boost"])
+
+    def test_a_mode_set_elsewhere_during_a_switch_still_shows(self):
+        for start in ({}, {"setpoint_c": 20}, {"heater": 2}):
+            with self.subTest(start=start):
+                shown = self.switch_with_reads_between(
+                    start, "heat", "low", [{"boost_mode": True}], {"boost_mode": True})
+                self.assertEqual(shown, ["boost"])
+                self.assertEqual(self.heater(), "boost")
+        shown = self.switch_with_reads_between(
+            {"setpoint_c": 20}, "heat", "low", [{"heater": 1}], {"heater": 1})
+        self.assertEqual(shown, ["fan"])
+        shown = self.switch_with_reads_between(
+            {"setpoint_c": 20}, "heat", "low", [{"setpoint_c": 24}], {"setpoint_c": 24})
+        self.assertEqual(shown, ["thermo:24"])
+
+    def test_an_outside_off_shows_once_the_write_has_landed(self):
+        """Limit: Off made elsewhere while thermostat -> Low is in flight looks like the
+        fireplace switching, so it's hidden until the write's own read, then shows."""
+        shown = self.switch_with_reads_between({"setpoint_c": 20}, "heat", "low", [{}], {})
+        self.assertEqual(shown, ["low"])
+        self.assertEqual(self.heater(), "off")
+        self.tick(1)
+        self.assertEqual(self.heater(poll=True), "off")
 
 
 class CeilingTests(Fresh, SimpleTestCase):

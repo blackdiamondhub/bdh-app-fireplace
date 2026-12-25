@@ -19,6 +19,16 @@
 - Voice assistant: the heater takes off, fan only, low, high or boost, or a thermostat temperature.
   The separate eco and boost switches are gone.
 - The pending and ordering rules from 1.2.0b7 apply to the heater's mode as a whole.
+- The fireplace switches its heater properties one at a time, so a read part-way through (say
+  thermostat to Low reading as Off for a moment) is the fireplace switching, not a change made
+  elsewhere, and keeps showing the new mode. Limit: an Off made elsewhere during that moment looks
+  the same, so it shows from the first read after the write landed, not before.
+- Heater Off turns off what the fireplace reports running, plus a mode still on its way: Off with
+  the thermostat on and a Low just sent turns the thermostat off too.
+- Flame off drops a − / + target (or a slider or colour) still waiting for its pause, so it can't
+  turn the fireplace back on after the Off.
+- Voice assistant: a heater setting together with a temperature (say off and 22 °C) is refused,
+  and nothing is changed.
 ## 1.2.0b8
 
 - Heater Low now turns on the fireplace's Eco mode (`eco_mode=1`), which is what the Napoleon app
