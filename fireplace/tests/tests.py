@@ -1750,6 +1750,48 @@ class OverlapTests(Fresh, SimpleTestCase):
         self.tick(service.PENDING_S + 1)
         self.assertEqual(self.heater(poll=True), "off")
 
+    def test_a_low_retried_after_signing_in_again_still_lands_before_off(self):
+        """Low's first try is rejected (the session expired), the bridge signs in again and
+        sends Low again. Off, sent meanwhile, must still land after that retry."""
+        service.state(max_age=0)
+        self.tick(61)  # past the sign-in gap, so the bridge may sign in again
+        orig = self.living.set_eco_mode
+        held, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        box = {}
+
+        async def eco_rejected_once(value):
+            if value and not held.is_set():
+                held.set()
+                await asyncio.to_thread(release.wait, 10)
+                raise NapoleonAuthError("token refresh failed")
+            await orig(value)
+        self.living.set_eco_mode = eco_rejected_once
+        factory = cloud.client_factory
+
+        async def slow_sign_in(*creds):
+            # The new sign-in takes a moment: long enough for an Off that isn't queued behind
+            # Low to finish first (1 s at most, so a queued Off just waits it out).
+            await asyncio.to_thread(box["off"].join, 1.0)
+            return await factory(*creds)
+        patch.object(cloud, "client_factory", slow_sign_in).start()
+        t1, low = self.background(service.act, LIVING, "heat", "low")
+        self.assertTrue(held.wait(10))
+        box["off"], off = self.background(service.act, LIVING, "heat", "off")
+        box["off"].join(0.3)  # Off is planned and waiting behind Low
+        release.set()
+        t1.join(10)
+        box["off"].join(10)
+        self.assertNotIn("error", low)
+        self.assertNotIn("error", off)
+        self.assertEqual(len(self.logins), 2)  # it did sign in again
+        calls = self.living.calls
+        self.assertLess(calls.index(("set_eco_mode", True)), calls.index(("set_eco_mode", False)))
+        self.assertFalse(self.living.cloud.eco_mode)
+        self.assertEqual(off["value"]["model"]["heat"], "off")
+        self.tick(service.PENDING_S + 1)
+        self.assertEqual(self.heater(poll=True), "off")
+
     def test_a_poll_that_read_before_a_write_never_overwrites_it(self):
         held, release = self.hold("refresh", lambda s: s.heater == 0)
         self.tick(service.FAST_POLL)

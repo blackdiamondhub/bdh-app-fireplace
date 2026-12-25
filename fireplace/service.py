@@ -856,22 +856,21 @@ def act(dsn, action, value) -> dict:
         # Take a place in this fireplace's write queue, in issue order (still under _lock).
         before = _write_tail.get(dsn)
         done = _write_tail[dsn] = threading.Event()
-        started = threading.Event()
 
     async def run(client):
-        started.set()
-        try:
-            if before is not None and not before.is_set():
-                # The write issued before this one hasn't reached the cloud yet; this one was
-                # planned on top of it (Off clears a Low in flight), so it must land after it.
-                # Bounded: a write that never ends times its own call out.
-                await asyncio.to_thread(before.wait, cloud.CALL_TIMEOUT)
-            fp = await _fireplace(client, dsn)
-            for setter, arg, _, _ in steps:
-                call = getattr(fp, setter)
-                await (call() if arg is NO_ARG else call(arg))
-        finally:
-            done.set()  # the next write may go; the read below can overlap it
+        # The place in the queue lasts until the writes have landed, or until the whole call
+        # has ended (act's finally) - not one attempt: cloud.call runs this again after
+        # signing in again, and that retry must still come before the next write.
+        if before is not None and not before.is_set():
+            # The write issued before this one hasn't reached the cloud yet; this one was
+            # planned on top of it (Off clears a Low in flight), so it must land after it.
+            # Bounded: a write that never ends times its own call out.
+            await asyncio.to_thread(before.wait, cloud.CALL_TIMEOUT)
+        fp = await _fireplace(client, dsn)
+        for setter, arg, _, _ in steps:
+            call = getattr(fp, setter)
+            await (call() if arg is NO_ARG else call(arg))
+        done.set()  # landed: the next write may go; the read below can overlap it
         read = _next_seq()  # this read starts after the writes landed
         try:
             return read, await fp.refresh()
@@ -882,14 +881,14 @@ def act(dsn, action, value) -> dict:
     try:
         read, new_state = cloud.call(run)
     except BaseException:
-        if not started.is_set():
-            done.set()  # it never ran; once it runs, run() lets the next write go
         with _lock:
             pend = _pending.get(dsn, {})
             for field, rec in mine.items():
                 if pend.get(field) is rec:
                     del pend[field]
         raise
+    finally:
+        done.set()  # every attempt is over (failed, timed out and cancelled, or done)
     with _lock:
         until = cloud.clock() + PENDING_S
         for rec in mine.values():
