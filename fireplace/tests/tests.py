@@ -1283,10 +1283,13 @@ class RawClient(FakeClient):
 
     def __init__(self, devices):
         self.devices = {d.serial_number: d for d in devices}
+        self.before_write = None  # async (): runs before a write reaches the cloud
         super().__init__([NapoleonFireplace(self, d) for d in devices])
 
     async def ayla_request(self, method, url, json=None, **kw):
         if method == "post":
+            if self.before_write:
+                await self.before_write()
             for dp in json["batch_datapoints"]:
                 dev = self.devices[dp["dsn"]]
                 if not dev.lag and dp["name"] in dev.cloud:
@@ -1294,6 +1297,36 @@ class RawClient(FakeClient):
                     dev.exclude(dp["name"])
             return _Resp("{}")
         return _Resp('{"device": {"connection_status": "Online"}}')
+
+
+# action, value, wire, raw set outside BDH while the write is pending, model key, what must show
+PENDING_CASES = [
+    ("heater", 1, "heater", 2, "heater", 2),
+    ("heater", 2, "heater", 1, "heater", 1),
+    ("temp", 22, "set_temperature", 1, "setpoint", 19),
+    ("flame_speed", 5, "flame_speed", 1, "flame_speed", 1),
+    ("orange", 4, "orange_flame", 4, "orange", 1),
+    ("yellow", 0, "yellow_flame", 1, "yellow", 4),
+    ("ember_rgb", [1, 2, 3], "ember_bed_red", 9, "ember_rgb", [9, 90, 30]),
+    ("ember_bri", 4, "ember_bed_brightness", 1, "ember_bri", 1),
+    ("top_rgb", [4, 5, 6], "top_light_red", 200, "top_rgb", [200, 0, 0]),
+    ("favourite", "summerday", "current_viewing_favourites", "partytime", "favourite", "partytime"),
+]
+
+
+def background(test, fn, *args):
+    """Run ``fn(*args)`` on a thread; returns (thread, out) with out["value"] or out["error"]."""
+    out = {}
+
+    def go():
+        try:
+            out["value"] = fn(*args)
+        except BaseException as exc:  # noqa: BLE001
+            out["error"] = exc
+    t = threading.Thread(target=go, daemon=True)
+    t.start()
+    test.addCleanup(t.join, 10)
+    return t, out
 
 
 class OutsideChangeTests(Fresh, SimpleTestCase):
@@ -1367,19 +1400,7 @@ class OutsideChangeTests(Fresh, SimpleTestCase):
         self.assertEqual(self.poll()["heater"], 0)
 
     def test_a_pending_write_never_hides_a_newer_cloud_value(self):
-        cases = [  # action, value, wire, raw set outside BDH, model key, shown
-            ("heater", 1, "heater", 2, "heater", 2),
-            ("heater", 2, "heater", 1, "heater", 1),
-            ("temp", 22, "set_temperature", 1, "setpoint", 19),
-            ("flame_speed", 5, "flame_speed", 1, "flame_speed", 1),
-            ("orange", 4, "orange_flame", 4, "orange", 1),
-            ("yellow", 0, "yellow_flame", 1, "yellow", 4),
-            ("ember_rgb", [1, 2, 3], "ember_bed_red", 9, "ember_rgb", [9, 90, 30]),
-            ("ember_bri", 4, "ember_bed_brightness", 1, "ember_bri", 1),
-            ("top_rgb", [4, 5, 6], "top_light_red", 200, "top_rgb", [200, 0, 0]),
-            ("favourite", "summerday", "current_viewing_favourites", "partytime", "favourite", "partytime"),
-        ]
-        for action, value, wire, raw, key, shown in cases:
+        for action, value, wire, raw, key, shown in PENDING_CASES:
             with self.subTest(action=action, value=value):
                 self.dev.cloud = {n: [t, v] for n, (t, v) in RAW.items()}
                 self.tick(service.PENDING_S + 1)
@@ -1393,6 +1414,32 @@ class OutsideChangeTests(Fresh, SimpleTestCase):
                 self.dev.cloud[wire][1] = raw
                 self.assertEqual(self.poll(1)[key], shown)
                 self.dev.lag = False
+
+    def test_an_outside_change_shows_while_the_write_is_in_flight(self):
+        for action, value, wire, raw, key, shown in PENDING_CASES:
+            with self.subTest(action=action, value=value):
+                self.dev.cloud = {n: [t, v] for n, (t, v) in RAW.items()}
+                self.tick(service.PENDING_S + 1)
+                before = self.poll()
+                held, release = threading.Event(), threading.Event()
+                self.addCleanup(release.set)
+
+                async def hold():
+                    if not held.is_set():
+                        held.set()
+                        await asyncio.to_thread(release.wait, 10)
+                self.client.before_write = hold
+                t, out = background(self, service.act, LIVING, action, value)
+                self.assertTrue(held.wait(10))
+                # In flight: a read still showing the old value doesn't undo it on other screens...
+                self.assertNotEqual(self.poll(1)[key], before[key])
+                # ...but a value nothing here wrote is a change made elsewhere, and shows at once.
+                self.dev.cloud[wire][1] = raw
+                self.assertEqual(self.poll(1)[key], shown)
+                release.set()
+                t.join(10)
+                self.assertNotIn("error", out)
+                self.client.before_write = None
 
     def test_rapid_low_then_high_survives_a_lagging_poll(self):
         self.dev.lag = True
@@ -1487,6 +1534,17 @@ class OverlapTests(Fresh, SimpleTestCase):
         with self.assertRaises(cloud.CloudError):
             service.act(LIVING, "flame_speed", 5)
         self.assertEqual(self.fp()["model"]["flame_speed"], 3)
+
+    def test_a_reply_reporting_another_value_shows_it(self):
+        async def high_elsewhere(name, value):
+            if name == "set_heater":
+                self.living.cloud.heater = 2  # High in the Napoleon app, just after our Low
+        self.living.hook = high_elsewhere
+        self.assertEqual(service.act(LIVING, "heater", 1)["model"]["heater"], 2)
+        self.assertEqual(self.heater(), 2)
+        self.tick(1)
+        self.assertEqual(self.heater(poll=True), 2)
+
 
 class CeilingTests(Fresh, SimpleTestCase):
     def test_a_setpoint_past_the_writable_ceiling_still_shows(self):

@@ -298,13 +298,15 @@ def ensure_fresh(max_age: float) -> None:
 def _effective(entry: Entry):
     """The polled state with unexpired pending writes laid over it.
 
-    While a write is in flight, or the snapshot was read before it landed, the
-    written value shows. After that it only hides a read that still shows a
-    value from *before* it (the cloud lags a few seconds); any other value is
-    a newer change made outside this app (the Napoleon app, the remote) and
-    wins at once. Limit: an outside change *back* to one of those older values
-    (say Off, just after Low here) looks like lag and stays hidden until the
-    write expires (``PENDING_S`` after it landed).
+    A pending write only hides a read that still shows a value from *before*
+    it: the value before the write, or an earlier write's (the cloud lags a few
+    seconds, and an older write can land late). Any other value is a newer
+    change made outside this app (the Napoleon app, the remote) and wins at
+    once, while the write is in flight too. The write's own value ends it only
+    once it has landed and been read back; until then it keeps the field, so a
+    late echo of an earlier write can't show. Limit: an outside change *back*
+    to one of those older values (say Off, just after Low here) looks like lag
+    and stays hidden until the write expires (``PENDING_S`` after it landed).
     """
     now = cloud.clock()
     state = entry.state
@@ -314,14 +316,16 @@ def _effective(entry: Entry):
     over = {}
     for field, rec in list(pend.items()):
         polled = getattr(state, field, None)
+        landed = rec.after is not None and entry.seq >= rec.after
         if now > rec.until:
             del pend[field]
-        elif rec.after is None or entry.seq < rec.after:
+        elif polled == rec.value:
+            if landed:
+                del pend[field]
+        elif polled in rec.stale:
             over[field] = rec.value
-        elif polled == rec.value or polled not in rec.stale:
-            del pend[field]
         else:
-            over[field] = rec.value
+            del pend[field]  # changed outside this app: that wins
     return dataclasses.replace(state, **over) if over else state
 
 

@@ -88,19 +88,19 @@
           delete this._pending[k];
           continue;
         }
-        // Until the write is acknowledged, and for any snapshot requested before that, the
-        // server can't have it yet: show the newest intent whatever the snapshot says.
-        if (p.acked == null || this._snapSeq < p.acked) {
-          m[k] = p.value;
+        if (sameVal(m[k], p.value)) {
+          // The write's own value ends it once acknowledged; until then it keeps the field, so
+          // a late echo of an earlier write (Low in Off, Low, Off) can't show.
+          if (p.acked != null) delete this._pending[k];
           continue;
         }
-        // A pending value only hides a server value from before it was set; any other server
-        // value is a newer change made elsewhere (the Napoleon app, the remote) and wins.
+        // A pending value only hides a server value from before it: the one it replaced, or an
+        // earlier write's. Any other value is a newer change made elsewhere (the Napoleon app,
+        // the remote) and wins at once, in flight or in the reply.
         // Limit: a change elsewhere *back to* a value from before the write (e.g. Off again)
         // looks like a lagging read, so it shows only when the pending value expires.
-        const stale = p.stale.some((v) => sameVal(m[k], v));
-        if (sameVal(m[k], p.value) || !stale) delete this._pending[k];
-        else m[k] = p.value;
+        if (p.stale.some((v) => sameVal(m[k], v))) m[k] = p.value;
+        else delete this._pending[k];
       }
       if (!m.power) m.heater = 0;
       return m;

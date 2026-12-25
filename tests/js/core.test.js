@@ -245,11 +245,6 @@ for (const [action, value, key, before, outside] of OUTSIDE) {
     h.card.act(action, value);
     const shown = h.card.model()[key];
     assert.notDeepEqual(shown, before);
-    // In flight, nothing the server says can have the write yet.
-    h.card.setServer(model({ [key]: outside }));
-    assert.deepEqual(h.card.model()[key], shown);
-    h.advance(700); // debounced actions send now
-    await h.flush(); // acknowledged
     // The server still shows the value from before the write: the write is in flight.
     h.card.setServer(model({ [key]: before }));
     assert.deepEqual(h.card.model()[key], shown);
@@ -379,5 +374,37 @@ test('pending values are timed on performance.now, not the wall clock', async ()
     assert.equal(card.model().heater, 1); // a lagging poll; the 12 s window isn't over
   } finally {
     Date.now = realNow;
+  }
+});
+
+test('a reply reporting another value shows it', async () => {
+  const h = deferred({ heater: 0 });
+  h.card.act('heater', 1);
+  await h.reply(0, { heater: 2 }); // High in the Napoleon app, just after our Low
+  assert.equal(h.card.model().heater, 2);
+});
+
+test('a newer poll with a value nothing here wrote shows while the write is in flight', async () => {
+  const h = deferred({ heater: 0 });
+  h.card.act('heater', 1);
+  h.card.setServer(model({ heater: 0 })); // lagging
+  assert.equal(h.card.model().heater, 1);
+  h.card.setServer(model({ heater: 2 })); // High in the Napoleon app, 44 s into a slow Low
+  assert.equal(h.card.model().heater, 2);
+  await h.reply(0, { heater: 2 });
+  assert.equal(h.card.model().heater, 2);
+});
+
+test('the same pending changes after acknowledgement', async () => {
+  for (const [action, value, key, before, outside] of OUTSIDE) {
+    const h = harness({ [key]: before });
+    h.card.act(action, value);
+    const shown = h.card.model()[key];
+    h.advance(700);
+    await h.flush(); // acknowledged
+    h.card.setServer(model({ [key]: before }));
+    assert.deepEqual(h.card.model()[key], shown, key);
+    h.card.setServer(model({ [key]: outside }));
+    assert.deepEqual(h.card.model()[key], outside, key);
   }
 });
