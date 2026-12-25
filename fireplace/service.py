@@ -8,6 +8,7 @@ any *other* value is a change made outside the app, and it wins at once.
 """
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import itertools
 import logging
@@ -137,6 +138,10 @@ _error: str | None = None
 # dsn -> field -> the newest write to that field
 _pending: dict[str, dict[str, _Pending]] = {}
 _last_viewer: float | None = None
+# dsn -> the newest write's "done" event. Writes to one fireplace reach the cloud in the order
+# they were issued: each waits for the one before it (see act), so a slow Low can't land after
+# the Off that was planned on top of it and turn heat back on.
+_write_tail: dict[str, threading.Event] = {}
 # Orders writes and reads: a snapshot only replaces one whose read started earlier.
 _seq = itertools.count(1)
 
@@ -157,6 +162,7 @@ def reset() -> None:
     with _lock:
         _entries.clear()
         _pending.clear()
+        _write_tail.clear()
         _polled_at = _error = _last_viewer = None
     _fps.clear()
     _not_fireplaces.clear()
@@ -329,7 +335,10 @@ def _effective(entry: Entry):
     has its value from before the write or the write's own is the fireplace
     switching, not an outside change, and is hidden while the write is in
     flight. Limit: an outside Off made then looks the same; it shows from the
-    first read after the write landed (the reply's own read on).
+    first read after the write landed (the reply's own read on). The other side
+    of that: the reply's own read can catch the fireplace still cancelling the
+    old mode and show Off (or the old mode) for a moment, until the next poll.
+    That is accepted rather than hiding outside changes for longer.
     """
     now = cloud.clock()
     state = entry.state
@@ -844,12 +853,25 @@ def act(dsn, action, value) -> dict:
             stale.discard(new)
             allowed = _allowed(entry.state, new, prev) if field == "heat" else None
             pend[field] = mine[field] = _Pending(new, in_flight, frozenset(stale), allowed=allowed)
+        # Take a place in this fireplace's write queue, in issue order (still under _lock).
+        before = _write_tail.get(dsn)
+        done = _write_tail[dsn] = threading.Event()
+        started = threading.Event()
 
     async def run(client):
-        fp = await _fireplace(client, dsn)
-        for setter, arg, _, _ in steps:
-            call = getattr(fp, setter)
-            await (call() if arg is NO_ARG else call(arg))
+        started.set()
+        try:
+            if before is not None and not before.is_set():
+                # The write issued before this one hasn't reached the cloud yet; this one was
+                # planned on top of it (Off clears a Low in flight), so it must land after it.
+                # Bounded: a write that never ends times its own call out.
+                await asyncio.to_thread(before.wait, cloud.CALL_TIMEOUT)
+            fp = await _fireplace(client, dsn)
+            for setter, arg, _, _ in steps:
+                call = getattr(fp, setter)
+                await (call() if arg is NO_ARG else call(arg))
+        finally:
+            done.set()  # the next write may go; the read below can overlap it
         read = _next_seq()  # this read starts after the writes landed
         try:
             return read, await fp.refresh()
@@ -860,6 +882,8 @@ def act(dsn, action, value) -> dict:
     try:
         read, new_state = cloud.call(run)
     except BaseException:
+        if not started.is_set():
+            done.set()  # it never ran; once it runs, run() lets the next write go
         with _lock:
             pend = _pending.get(dsn, {})
             for field, rec in mine.items():

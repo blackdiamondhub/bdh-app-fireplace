@@ -1720,6 +1720,36 @@ class OverlapTests(Fresh, SimpleTestCase):
         self.tick(service.PENDING_S + 1)
         self.assertEqual(self.heater(poll=True), "high")
 
+    def test_off_sent_while_low_is_on_its_way_wins(self):
+        """Low is held before it reaches the cloud, Off is sent and answered, then Low arrives:
+        writes land in the order they were made, so the fireplace ends up off."""
+        orig = self.living.set_eco_mode
+        held, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        async def eco_held(value):
+            if value and not held.is_set():
+                held.set()
+                await asyncio.to_thread(release.wait, 10)  # Low not at the cloud yet
+            await orig(value)
+        self.living.set_eco_mode = eco_held
+        t1, low = self.background(service.act, LIVING, "heat", "low")
+        self.assertTrue(held.wait(10))
+        t2, off = self.background(service.act, LIVING, "heat", "off")
+        t2.join(0.5)
+        self.assertTrue(t2.is_alive(), "Off must wait for the Low before it")
+        release.set()
+        t1.join(10)
+        t2.join(10)
+        self.assertNotIn("error", low)
+        self.assertNotIn("error", off)
+        calls = self.living.calls
+        self.assertLess(calls.index(("set_eco_mode", True)), calls.index(("set_eco_mode", False)))
+        self.assertFalse(self.living.cloud.eco_mode)
+        self.assertEqual(off["value"]["model"]["heat"], "off")
+        self.tick(service.PENDING_S + 1)
+        self.assertEqual(self.heater(poll=True), "off")
+
     def test_a_poll_that_read_before_a_write_never_overwrites_it(self):
         held, release = self.hold("refresh", lambda s: s.heater == 0)
         self.tick(service.FAST_POLL)

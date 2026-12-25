@@ -22,7 +22,12 @@
 - The fireplace switches its heater properties one at a time, so a read part-way through (say
   thermostat to Low reading as Off for a moment) is the fireplace switching, not a change made
   elsewhere, and keeps showing the new mode. Limit: an Off made elsewhere during that moment looks
-  the same, so it shows from the first read after the write landed, not before.
+  the same, so it shows from the first read after the write landed, not before. The other side of
+  that: the read right after a change can catch the fireplace still cancelling the old mode and
+  show Off for a moment, until the next poll.
+- Heat (and every other) writes to one fireplace reach the cloud in the order they were made: a
+  write waits for the one before it. Off sent while a Low is still on its way can no longer land
+  first and be undone by the late Low.
 - Heater Off turns off what the fireplace reports running, plus a mode still on its way: Off with
   the thermostat on and a Low just sent turns the thermostat off too.
 - Flame off drops a − / + target (or a slider or colour) still waiting for its pause, so it can't
