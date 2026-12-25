@@ -1,7 +1,9 @@
+import asyncio
 import dataclasses
 import json
 import pathlib
 import re
+import threading
 from unittest.mock import patch
 
 from django.test import Client, SimpleTestCase, TestCase
@@ -58,12 +60,18 @@ class FakeFireplace:
         self.calls = []
         self.lag = False  # writes don't show up in reads yet
         self.refresh_error = None
+        # async hook(event, value): after a write lands ("set_heater", 1) and after a read
+        # ("refresh", the snapshot) but before it's returned. Lets tests overlap requests.
+        self.hook = None
 
     async def refresh(self):
         if self.refresh_error:
             raise self.refresh_error
-        self.state = dataclasses.replace(self.cloud)
-        return self.state
+        snap = dataclasses.replace(self.cloud)
+        if self.hook:
+            await self.hook("refresh", snap)
+        self.state = snap
+        return snap
 
     def __getattr__(self, name):
         if name not in SETTERS:
@@ -73,6 +81,8 @@ class FakeFireplace:
             self.calls.append((name, value))
             if not self.lag:
                 setattr(self.cloud, SETTERS[name], value)
+            if self.hook:
+                await self.hook(name, value)
         return setter
 
 
@@ -1189,3 +1199,359 @@ class WorkerSurvivesEveryPollFailureTests(Fresh, SimpleTestCase):
         text = "\n".join(logs.output)
         self.assertIn("BrokerError", text)
         self.assertNotIn("RemoteDisconnected", text)
+
+# ── bdh-app-fireplace#10: changes made outside BDH ──
+#
+# FakeFireplace above fakes pynapoleon's *decoded* state, so it can't catch a
+# property pynapoleon never decodes (set_temperature was read as None because
+# ayla-iot-unofficial renames it). These tests run the real pynapoleon
+# Fireplace over the real Ayla Device, fed raw properties.json payloads; the
+# Napoleon app or the remote changing a wire property is a write to
+# ``RawDevice.cloud``.
+
+from ayla_iot_unofficial.device import Device as AylaDevice  # noqa: E402
+from pynapoleon.device import Fireplace as NapoleonFireplace  # noqa: E402
+
+RAW = {  # wire name -> (base_type, raw value); decodes to a lit Living Room
+    "power_on_off": ("boolean", 1), "flame_speed": ("integer", 3),
+    "orange_flame": ("integer", 3), "yellow_flame": ("integer", 3),  # wire 5-n
+    "heater": ("integer", 0), "set_temperature": ("integer", 3),  # 21 °C
+    "eco_mode": ("boolean", 0), "boost_mode": ("boolean", 0),
+    "ember_bed_red": ("integer", 255), "ember_bed_green": ("integer", 90), "ember_bed_blue": ("integer", 30),
+    "ember_bed_brightness": ("integer", 3), "ember_bed_cycling": ("boolean", 0),
+    "top_light_red": ("integer", 0), "top_light_green": ("integer", 0), "top_light_blue": ("integer", 0),
+    "top_light_cycling": ("boolean", 0), "current_viewing_favourites": ("string", "campfirewarmth"),
+    "heater_status": ("boolean", None), "current_temp_c": ("integer", 20),
+}
+
+# (wire name, raw value set outside BDH, model key, what the page must show)
+OUTSIDE_CHANGES = [
+    ("heater", 1, "heater", 1),
+    ("heater", 2, "heater", 2),
+    ("set_temperature", 1, "setpoint", 19),
+    ("set_temperature", 5, "setpoint", 23),
+    ("power_on_off", 0, "power", False),
+    ("flame_speed", 5, "flame_speed", 5),
+    ("orange_flame", 1, "orange", 4),
+    ("yellow_flame", 5, "yellow", 0),
+    ("eco_mode", 1, "eco", True),
+    ("boost_mode", 1, "boost", True),
+    ("ember_bed_red", 7, "ember_rgb", [7, 90, 30]),
+    ("ember_bed_brightness", 1, "ember_bri", 1),
+    ("ember_bed_cycling", 1, "ember_cycle", True),
+    ("top_light_blue", 200, "top_rgb", [0, 0, 200]),
+    ("top_light_cycling", 1, "top_cycle", True),
+    ("current_viewing_favourites", "summerday", "favourite", "summerday"),
+]
+
+
+class RawDevice(AylaDevice):
+    """The real Ayla Device; ``async_update`` reads ``cloud`` the way properties.json does."""
+
+    def __init__(self, dsn, name):
+        super().__init__(None, {"dsn": dsn, "key": 1, "oem_model": "napoleon", "model": "AY001",
+                                "mac": "aabbccddeeff", "lan_ip": "192.0.2.9", "product_name": name})
+        self.cloud = {n: [t, v] for n, (t, v) in RAW.items()}
+        self.lag = False  # BDH's writes haven't reached the cloud yet
+
+    def exclude(self, name):
+        """What the fireplace does after a write (seen at Sun Peaks on 2026-12-24): manual heat
+        and the thermostat exclude each other, so turning one on clears the other."""
+        other = {"heater": "set_temperature", "set_temperature": "heater"}.get(name)
+        if other and self.cloud[name][1]:
+            self.cloud[other][1] = 0
+
+    async def async_update(self, property_list=None):
+        return self._do_update(property_list is None, [
+            {"property": {"name": n, "base_type": t, "value": v, "direction": "input"}}
+            for n, (t, v) in self.cloud.items()])
+
+
+class _Resp:
+    def __init__(self, body):
+        self.status, self._body = 200, body
+
+    async def text(self):
+        return self._body
+
+    def release(self):
+        pass
+
+
+class RawClient(FakeClient):
+    """A NapoleonClient whose cloud is ``RawDevice``s; writes go through pynapoleon's real encoders."""
+
+    def __init__(self, devices):
+        self.devices = {d.serial_number: d for d in devices}
+        self.before_write = None  # async (): runs before a write reaches the cloud
+        super().__init__([NapoleonFireplace(self, d) for d in devices])
+
+    async def ayla_request(self, method, url, json=None, **kw):
+        if method == "post":
+            if self.before_write:
+                await self.before_write()
+            for dp in json["batch_datapoints"]:
+                dev = self.devices[dp["dsn"]]
+                if not dev.lag and dp["name"] in dev.cloud:
+                    dev.cloud[dp["name"]][1] = dp["datapoint"]["value"]
+                    dev.exclude(dp["name"])
+            return _Resp("{}")
+        return _Resp('{"device": {"connection_status": "Online"}}')
+
+
+# action, value, wire, raw set outside BDH while the write is pending, model key, what must show
+PENDING_CASES = [
+    ("heater", 1, "heater", 2, "heater", 2),
+    ("heater", 2, "heater", 1, "heater", 1),
+    ("temp", 22, "set_temperature", 1, "setpoint", 19),
+    ("flame_speed", 5, "flame_speed", 1, "flame_speed", 1),
+    ("orange", 4, "orange_flame", 4, "orange", 1),
+    ("yellow", 0, "yellow_flame", 1, "yellow", 4),
+    ("ember_rgb", [1, 2, 3], "ember_bed_red", 9, "ember_rgb", [9, 90, 30]),
+    ("ember_bri", 4, "ember_bed_brightness", 1, "ember_bri", 1),
+    ("top_rgb", [4, 5, 6], "top_light_red", 200, "top_rgb", [200, 0, 0]),
+    ("favourite", "summerday", "current_viewing_favourites", "partytime", "favourite", "partytime"),
+]
+
+
+def background(test, fn, *args):
+    """Run ``fn(*args)`` on a thread; returns (thread, out) with out["value"] or out["error"]."""
+    out = {}
+
+    def go():
+        try:
+            out["value"] = fn(*args)
+        except BaseException as exc:  # noqa: BLE001
+            out["error"] = exc
+    t = threading.Thread(target=go, daemon=True)
+    t.start()
+    test.addCleanup(t.join, 10)
+    return t, out
+
+
+class OutsideChangeTests(Fresh, SimpleTestCase):
+    """Anything changed in the Napoleon app or on the remote shows after the next poll,
+    and a pending BDH write never hides a newer cloud value."""
+
+    def setUp(self):
+        super().setUp()
+        self.dev = RawDevice(LIVING, "Living Room")
+        self.client = RawClient([self.dev])  # the client factory hands out self.client
+        service.state(max_age=0)
+
+    def poll(self, seconds=service.FAST_POLL):
+        self.tick(seconds)
+        return service.state(max_age=0)["fireplaces"][0]["model"]
+
+    def test_every_field_decodes(self):
+        m = self.fp()["model"]
+        self.assertEqual(
+            {k: m[k] for k in ("power", "heater", "setpoint", "flame_speed", "orange", "yellow", "eco", "boost",
+                                "ember_rgb", "ember_bri", "ember_cycle", "top_rgb", "top_cycle", "favourite")},
+            {"power": True, "heater": 0, "setpoint": 21, "flame_speed": 3, "orange": 2, "yellow": 2,
+             "eco": False, "boost": False, "ember_rgb": [255, 90, 30], "ember_bri": 3, "ember_cycle": False,
+             "top_rgb": [0, 0, 0], "top_cycle": False, "favourite": "campfirewarmth"})
+
+    def test_every_written_property_is_covered(self):
+        from pynapoleon import const
+        writable = set(const.SET_PROPERTY_NAMES.values()) - set(const.SCHEDULE_PROPS) - {"favourite_active"}
+        rgb = {f"{p}_{c}" for p in ("ember_bed", "top_light") for c in ("red", "green", "blue")}
+        covered = {w for w, *_ in OUTSIDE_CHANGES} | rgb  # one channel per colour is enough
+        self.assertLessEqual(writable, covered, sorted(writable - covered))
+
+    def test_outside_change_shows_on_the_next_poll(self):
+        for wire, raw, key, shown in OUTSIDE_CHANGES:
+            with self.subTest(wire=wire, raw=raw):
+                before = self.poll()
+                self.dev.cloud[wire][1] = raw
+                after = self.poll()
+                self.assertEqual(after[key], shown)
+                self.dev.cloud[wire][1] = RAW[wire][1]
+                self.assertEqual(self.poll(), before)
+
+    def test_2026_12_24_at_sun_peaks_replayed(self):
+        """The Napoleon app turned the heat on as a thermostat (set_temperature=1, heater still 0);
+        BDH then set Low, which cleared the setpoint, and Off. Setpoint and manual heater are
+        separate fields and each must show what the cloud says."""
+        def shown(m):
+            return m["setpoint"], m["heater"]
+
+        self.assertEqual(shown(self.fp()["model"]), (21, 0))
+        # The Napoleon app: thermostat on at 19 °C. Manual heat stays off.
+        self.dev.cloud["set_temperature"][1] = 1
+        self.dev.exclude("set_temperature")
+        self.assertEqual(self.dev.cloud["heater"][1], 0)
+        self.assertEqual(shown(self.poll()), (19, 0))
+        # BDH Low: manual heat on; the fireplace clears the setpoint (raw 0 decodes as 18 °C today).
+        self.assertEqual(shown(service.act(LIVING, "heater", 1)["model"]), (18, 1))
+        self.assertEqual((self.dev.cloud["set_temperature"][1], self.dev.cloud["heater"][1]), (0, 1))
+        self.assertEqual(shown(self.poll()), (18, 1))
+        # BDH Off.
+        self.assertEqual(shown(service.act(LIVING, "heater", 0)["model"]), (18, 0))
+        self.assertEqual((self.dev.cloud["set_temperature"][1], self.dev.cloud["heater"][1]), (0, 0))
+        self.assertEqual(shown(self.poll()), (18, 0))
+
+    def test_heater_turned_on_in_the_napoleon_app_shows_then_bdh_turns_it_off(self):
+        self.assertEqual(self.fp()["model"]["heater"], 0)
+        self.dev.cloud["heater"][1] = 1
+        self.assertEqual(self.poll()["heater"], 1)
+        self.assertEqual(service.act(LIVING, "heater", 0)["model"]["heater"], 0)
+        self.assertEqual(self.dev.cloud["heater"][1], 0)
+        self.assertEqual(self.poll()["heater"], 0)
+
+    def test_a_pending_write_never_hides_a_newer_cloud_value(self):
+        for action, value, wire, raw, key, shown in PENDING_CASES:
+            with self.subTest(action=action, value=value):
+                self.dev.cloud = {n: [t, v] for n, (t, v) in RAW.items()}
+                self.tick(service.PENDING_S + 1)
+                before = self.poll()
+                self.dev.lag = True
+                written = service.act(LIVING, action, value)["model"][key]
+                self.assertNotEqual(written, before[key])
+                # The cloud still shows the old value: the write is in flight.
+                self.assertEqual(self.poll(1)[key], written)
+                # Changed in the Napoleon app meanwhile: that wins on the next poll.
+                self.dev.cloud[wire][1] = raw
+                self.assertEqual(self.poll(1)[key], shown)
+                self.dev.lag = False
+
+    def test_an_outside_change_shows_while_the_write_is_in_flight(self):
+        for action, value, wire, raw, key, shown in PENDING_CASES:
+            with self.subTest(action=action, value=value):
+                self.dev.cloud = {n: [t, v] for n, (t, v) in RAW.items()}
+                self.tick(service.PENDING_S + 1)
+                before = self.poll()
+                held, release = threading.Event(), threading.Event()
+                self.addCleanup(release.set)
+
+                async def hold():
+                    if not held.is_set():
+                        held.set()
+                        await asyncio.to_thread(release.wait, 10)
+                self.client.before_write = hold
+                t, out = background(self, service.act, LIVING, action, value)
+                self.assertTrue(held.wait(10))
+                # In flight: a read still showing the old value doesn't undo it on other screens...
+                self.assertNotEqual(self.poll(1)[key], before[key])
+                # ...but a value nothing here wrote is a change made elsewhere, and shows at once.
+                self.dev.cloud[wire][1] = raw
+                self.assertEqual(self.poll(1)[key], shown)
+                release.set()
+                t.join(10)
+                self.assertNotIn("error", out)
+                self.client.before_write = None
+
+    def test_rapid_low_then_high_survives_a_lagging_poll(self):
+        self.dev.lag = True
+        service.act(LIVING, "heater", 1)
+        service.act(LIVING, "heater", 2)
+        self.assertEqual(self.poll(1)["heater"], 2)  # cloud still 0
+        self.dev.cloud["heater"][1] = 1  # Low landed, High not yet
+        self.assertEqual(self.poll(1)["heater"], 2)
+        self.dev.cloud["heater"][1] = 2
+        self.assertEqual(self.poll(1)["heater"], 2)
+
+class OverlapTests(Fresh, SimpleTestCase):
+    """Requests and polls that overlap on the cloud loop: a reply or a read that is older
+    never replaces a newer one, whatever order they finish in."""
+
+    def setUp(self):
+        super().setUp()
+        service.state(max_age=0)
+
+    def background(self, fn, *args):
+        out = {}
+
+        def go():
+            try:
+                out["value"] = fn(*args)
+            except BaseException as exc:  # noqa: BLE001
+                out["error"] = exc
+        t = threading.Thread(target=go, daemon=True)
+        t.start()
+        self.addCleanup(t.join, 10)
+        return t, out
+
+    def hold(self, event, when):
+        """Hold the first ``event`` (``"refresh"`` or a setter) for which ``when(value)``;
+        returns (held, release)."""
+        held, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        async def hook(name, value):
+            if name == event and not held.is_set() and when(value):
+                held.set()
+                await asyncio.to_thread(release.wait, 10)
+        self.living.hook = hook
+        return held, release
+
+    def heater(self, poll=False):
+        if poll:
+            service.state(max_age=0)
+        return self.fp()["model"]["heater"]
+
+    def test_a_late_low_reply_never_hides_a_confirmed_high(self):
+        held, release = self.hold("refresh", lambda s: s.heater == 1)
+        t, low = self.background(service.act, LIVING, "heater", 1)
+        self.assertTrue(held.wait(10))  # Low landed; its read (still Low) is held
+        self.assertEqual(service.act(LIVING, "heater", 2)["model"]["heater"], 2)  # High lands, is read
+        release.set()
+        t.join(10)
+        self.assertEqual(low["value"]["model"]["heater"], 2)
+        self.assertEqual(self.heater(), 2)
+        self.tick(1)
+        self.assertEqual(self.heater(poll=True), 2)
+        self.tick(service.PENDING_S + 1)
+        self.assertEqual(self.heater(poll=True), 2)
+
+    def test_a_poll_that_read_before_a_write_never_overwrites_it(self):
+        held, release = self.hold("refresh", lambda s: s.heater == 0)
+        self.tick(service.FAST_POLL)
+        t, polled = self.background(service.poll)
+        self.assertTrue(held.wait(10))  # the poll read the heater off
+        self.assertEqual(service.act(LIVING, "heater", 1)["model"]["heater"], 1)
+        release.set()
+        t.join(10)
+        self.assertNotIn("error", polled)
+        self.tick(service.PENDING_S + 1)  # the write's grace is over, and no poll since
+        self.assertEqual(self.heater(), 1)
+
+    def test_another_screen_sees_a_write_in_flight(self):
+        held, release = self.hold("set_heater", lambda v: v == 1)
+        self.living.lag = True
+        t, _ = self.background(service.act, LIVING, "heater", 1)
+        self.assertTrue(held.wait(10))
+        self.tick(1)
+        self.assertEqual(self.heater(poll=True), 1)
+        release.set()
+        t.join(10)
+        self.assertEqual(self.heater(poll=True), 1)
+
+    def test_a_failed_write_clears_only_its_own_value(self):
+        async def boom(value):
+            raise OSError("cloud said no")
+        self.living.set_flame_speed = boom
+        with self.assertRaises(cloud.CloudError):
+            service.act(LIVING, "flame_speed", 5)
+        self.assertEqual(self.fp()["model"]["flame_speed"], 3)
+
+    def test_a_reply_reporting_another_value_shows_it(self):
+        async def high_elsewhere(name, value):
+            if name == "set_heater":
+                self.living.cloud.heater = 2  # High in the Napoleon app, just after our Low
+        self.living.hook = high_elsewhere
+        self.assertEqual(service.act(LIVING, "heater", 1)["model"]["heater"], 2)
+        self.assertEqual(self.heater(), 2)
+        self.tick(1)
+        self.assertEqual(self.heater(poll=True), 2)
+
+
+class CeilingTests(Fresh, SimpleTestCase):
+    def test_a_setpoint_past_the_writable_ceiling_still_shows(self):
+        """24 °C set on the fireplace itself is shown as 24, not clamped to the 23 BDH can write."""
+        self.living.cloud.setpoint_c = 24
+        self.assertGreater(24, service.MAX_T)
+        self.assertEqual(self.fp()["model"]["setpoint"], 24)
+        with self.assertRaises(service.Invalid):
+            service.act(LIVING, "temp", 24)
+        self.assertEqual(self.living.calls, [])

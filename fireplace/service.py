@@ -3,11 +3,13 @@
 The worker (and the page, when the worker is late) polls the Napoleon cloud
 into a snapshot; the page and the homepage read that snapshot. Every write is
 remembered for ``PENDING_S`` seconds so a poll that still carries the old
-value (the cloud lags a few seconds) doesn't snap the UI back.
+value (the cloud lags a few seconds) doesn't snap the UI back. A poll showing
+any *other* value is a change made outside the app, and it wins at once.
 """
 from __future__ import annotations
 
 import dataclasses
+import itertools
 import logging
 import threading
 import time
@@ -99,6 +101,17 @@ class Entry:
     name: str
     online: bool
     state: object  # pynapoleon FireplaceState
+    seq: int = 0  # when the read behind ``state`` started (see _next_seq)
+
+
+@dataclasses.dataclass
+class _Pending:
+    """One field's newest write, laid over what the cloud reports."""
+
+    value: object
+    until: float
+    stale: frozenset  # values a lagging read may still show: before this write, or older writes
+    after: int | None = None  # reads that start at or after this seq saw the write; None = in flight
 
 
 _lock = threading.RLock()
@@ -106,8 +119,17 @@ _poll_lock = threading.Lock()
 _entries: dict[str, Entry] = {}
 _polled_at: float | None = None  # last attempt, ok or not
 _error: str | None = None
-_pending: dict[str, dict[str, tuple[object, float]]] = {}
+# dsn -> field -> the newest write to that field
+_pending: dict[str, dict[str, _Pending]] = {}
 _last_viewer: float | None = None
+# Orders writes and reads: a snapshot only replaces one whose read started earlier.
+_seq = itertools.count(1)
+
+
+def _next_seq() -> int:
+    with _lock:
+        return next(_seq)
+
 
 # Owned by the cloud loop thread: pynapoleon Fireplace objects by dsn.
 _fps: dict[str, object] = {}
@@ -229,6 +251,7 @@ def poll() -> None:
     """Read every fireplace from the cloud into the snapshot."""
     global _polled_at, _error
     with _poll_lock:
+        start = _next_seq()
         try:
             entries = cloud.call(_poll)
         except cloud.AuthFailed:
@@ -238,9 +261,16 @@ def poll() -> None:
             _set_error(str(exc))
             raise
         with _lock:
-            _entries.clear()
-            for e in entries:
-                _entries[e.dsn] = e
+            # An action may have read the cloud after this poll started (its
+            # write and refresh overlap the poll); keep that newer snapshot.
+            fresh = {e.dsn: e for e in entries}
+            for dsn in [d for d, e in _entries.items() if d not in fresh and e.seq < start]:
+                del _entries[dsn]
+            for dsn, e in fresh.items():
+                old = _entries.get(dsn)
+                if old is None or old.seq < start:
+                    e.seq = start
+                    _entries[dsn] = e
             _polled_at = cloud.clock()
             _error = None
 
@@ -266,18 +296,36 @@ def ensure_fresh(max_age: float) -> None:
 # ── state shaping ──
 
 def _effective(entry: Entry):
-    """The polled state with unexpired pending writes laid over it."""
+    """The polled state with unexpired pending writes laid over it.
+
+    A pending write only hides a read that still shows a value from *before*
+    it: the value before the write, or an earlier write's (the cloud lags a few
+    seconds, and an older write can land late). Any other value is a newer
+    change made outside this app (the Napoleon app, the remote) and wins at
+    once, while the write is in flight too. The write's own value ends it only
+    once it has landed and been read back; until then it keeps the field, so a
+    late echo of an earlier write can't show. Limit: an outside change *back*
+    to one of those older values (say Off, just after Low here) looks like lag
+    and stays hidden until the write expires (``PENDING_S`` after it landed).
+    """
     now = cloud.clock()
     state = entry.state
     pend = _pending.get(entry.dsn)
     if not pend:
         return state
     over = {}
-    for field, (value, until) in list(pend.items()):
-        if now > until or getattr(state, field, None) == value:
+    for field, rec in list(pend.items()):
+        polled = getattr(state, field, None)
+        landed = rec.after is not None and entry.seq >= rec.after
+        if now > rec.until:
             del pend[field]
+        elif polled == rec.value:
+            if landed:
+                del pend[field]
+        elif polled in rec.stale:
+            over[field] = rec.value
         else:
-            over[field] = value
+            del pend[field]  # changed outside this app: that wins
     return dataclasses.replace(state, **over) if over else state
 
 
@@ -614,28 +662,55 @@ def act(dsn, action, value) -> dict:
         poll()  # a cloud failure is reported as such, not as "not found"
     entry = _entry(dsn)
     with _lock:
+        entry = _entries.get(dsn) or entry
         steps = plan(_effective(entry), action, value)
-    if steps:
-        async def run(client):
-            fp = await _fireplace(client, dsn)
-            for setter, arg, _, _ in steps:
-                await getattr(fp, setter)(arg)
-            try:
-                await fp.refresh()
-            except Exception as exc:  # noqa: BLE001 - the write went through; pending covers it
-                log.info("Refresh after write failed: %s", exc)
-            return fp.state
+        if not steps:
+            return _shape(entry)
+        # Record the write as it's issued, in issue order: a slower, older
+        # request finishing late can't replace a newer one's record.
+        pend = _pending.setdefault(dsn, {})
+        mine: dict[str, _Pending] = {}
+        in_flight = cloud.clock() + cloud.CALL_TIMEOUT + PENDING_S
+        for _, _, field, new in steps:
+            # Values a lagging read may still show: the one before this
+            # write, and those of earlier writes to the field.
+            stale = {getattr(entry.state, field, None)}
+            prev = pend.get(field)
+            if prev is not None:
+                stale |= prev.stale | {prev.value}
+            stale.discard(new)
+            pend[field] = mine[field] = _Pending(new, in_flight, frozenset(stale))
 
-        new_state = cloud.call(run)
-        until = cloud.clock() + PENDING_S
+    async def run(client):
+        fp = await _fireplace(client, dsn)
+        for setter, arg, _, _ in steps:
+            await getattr(fp, setter)(arg)
+        read = _next_seq()  # this read starts after the writes landed
+        try:
+            return read, await fp.refresh()
+        except Exception as exc:  # noqa: BLE001 - the write went through; pending covers it
+            log.info("Refresh after write failed: %s", exc)
+            return read, None
+
+    try:
+        read, new_state = cloud.call(run)
+    except BaseException:
         with _lock:
-            pend = _pending.setdefault(dsn, {})
-            for _, _, field, new in steps:
-                pend[field] = (new, until)
-            entry = _entries.get(dsn) or entry
-            entry.state = new_state
-            _entries[dsn] = entry
+            pend = _pending.get(dsn, {})
+            for field, rec in mine.items():
+                if pend.get(field) is rec:
+                    del pend[field]
+        raise
     with _lock:
+        until = cloud.clock() + PENDING_S
+        for rec in mine.values():
+            # Superseded records don't matter: a newer write owns the field
+            # and already counts this value as stale.
+            rec.until, rec.after = until, read
+        entry = _entries.get(dsn) or entry
+        _entries[dsn] = entry
+        if new_state is not None and read > entry.seq:
+            entry.state, entry.seq = new_state, read
         return _shape(entry)
 
 
