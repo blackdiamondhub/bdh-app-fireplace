@@ -5,18 +5,7 @@ const assert = require('node:assert/strict');
 const core = require('../../fireplace/static/fireplace/fireplace-core.js');
 const { targetsFromModel } = require('../../fireplace/static/fireplace/flames.js');
 
-// The server sends the heater mode (`heat`) and the fields it derives. A test may give either.
 function model(over) {
-  over = Object.assign({}, over || {});
-  let heat = over.heat;
-  if (heat === undefined) {
-    if (over.boost) heat = 'boost';
-    else if (over.eco) heat = 'low';
-    else if ('heater' in over) heat = { 0: 'off', 1: 'low', 2: 'high' }[over.heater];
-    else if ('eco' in over || 'boost' in over) heat = 'off';
-    else heat = 'low';
-  }
-  delete over.heater; delete over.eco; delete over.boost;
   return Object.assign({
     available: true, power: true, heat: 'low', minT: 18, maxT: 27, stepT: 1,
     flame_speed: 3, orange: 2, yellow: 2, ember_on: true, ember_bri: 4, ember_max: 4, ember_rgb: [255, 90, 30],
@@ -285,7 +274,7 @@ test('heater on powers on; immediate actions are sent at once', () => {
 });
 
 test('a failed action rolls back and reports the error', async () => {
-  const h = harness({ heater: 0 }); // heater off, so Eco is a change
+  const h = harness();
   h.fail = 'Turn the fireplace on first';
   h.card.act('heat', 'high');
   assert.equal(h.card.model().heat, 'high');
@@ -405,6 +394,16 @@ function deferred(serverModel) {
   h.reject = (i, msg) => { h.open[i].reject(new Error(msg)); return h.flush(); };
   return h;
 }
+
+test('a failed High brings back the Low still in flight, not Off (1.2.0b8)', async () => {
+  const h = deferred({ heat: 'off' });
+  h.card.act('heat', 'low');
+  h.card.act('heat', 'high');
+  await h.reject(1, 'High failed');
+  assert.equal(h.card.model().heat, 'low');
+  await h.reject(0, 'Low failed too');
+  assert.equal(h.card.model().heat, 'off');
+});
 
 test('an older Low failing does not clear a pending High', async () => {
   const h = deferred({ heat: 'off' });

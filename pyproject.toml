@@ -11,7 +11,7 @@ license = { text = "MIT" }
 requires-python = ">=3.11"
 dependencies = [
     "bdh-sdk>=0.57,<1",
-    "pynapoleon>=0.0.7",
+    "pynapoleon==0.0.7",
     "aiohttp>=3.9",
 ]
 
