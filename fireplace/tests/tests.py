@@ -1254,6 +1254,13 @@ class RawDevice(AylaDevice):
         self.cloud = {n: [t, v] for n, (t, v) in RAW.items()}
         self.lag = False  # BDH's writes haven't reached the cloud yet
 
+    def exclude(self, name):
+        """What the fireplace does after a write (seen at Sun Peaks on 2026-12-24): manual heat
+        and the thermostat exclude each other, so turning one on clears the other."""
+        other = {"heater": "set_temperature", "set_temperature": "heater"}.get(name)
+        if other and self.cloud[name][1]:
+            self.cloud[other][1] = 0
+
     async def async_update(self, property_list=None):
         return self._do_update(property_list is None, [
             {"property": {"name": n, "base_type": t, "value": v, "direction": "input"}}
@@ -1284,6 +1291,7 @@ class RawClient(FakeClient):
                 dev = self.devices[dp["dsn"]]
                 if not dev.lag and dp["name"] in dev.cloud:
                     dev.cloud[dp["name"]][1] = dp["datapoint"]["value"]
+                    dev.exclude(dp["name"])
             return _Resp("{}")
         return _Resp('{"device": {"connection_status": "Online"}}')
 
@@ -1328,8 +1336,29 @@ class OutsideChangeTests(Fresh, SimpleTestCase):
                 self.dev.cloud[wire][1] = RAW[wire][1]
                 self.assertEqual(self.poll(), before)
 
+    def test_2026_12_24_at_sun_peaks_replayed(self):
+        """The Napoleon app turned the heat on as a thermostat (set_temperature=1, heater still 0);
+        BDH then set Low, which cleared the setpoint, and Off. Setpoint and manual heater are
+        separate fields and each must show what the cloud says."""
+        def shown(m):
+            return m["setpoint"], m["heater"]
+
+        self.assertEqual(shown(self.fp()["model"]), (21, 0))
+        # The Napoleon app: thermostat on at 19 °C. Manual heat stays off.
+        self.dev.cloud["set_temperature"][1] = 1
+        self.dev.exclude("set_temperature")
+        self.assertEqual(self.dev.cloud["heater"][1], 0)
+        self.assertEqual(shown(self.poll()), (19, 0))
+        # BDH Low: manual heat on; the fireplace clears the setpoint (raw 0 decodes as 18 °C today).
+        self.assertEqual(shown(service.act(LIVING, "heater", 1)["model"]), (18, 1))
+        self.assertEqual((self.dev.cloud["set_temperature"][1], self.dev.cloud["heater"][1]), (0, 1))
+        self.assertEqual(shown(self.poll()), (18, 1))
+        # BDH Off.
+        self.assertEqual(shown(service.act(LIVING, "heater", 0)["model"]), (18, 0))
+        self.assertEqual((self.dev.cloud["set_temperature"][1], self.dev.cloud["heater"][1]), (0, 0))
+        self.assertEqual(shown(self.poll()), (18, 0))
+
     def test_heater_turned_on_in_the_napoleon_app_shows_then_bdh_turns_it_off(self):
-        # 2026-12-24 at Sun Peaks, replayed.
         self.assertEqual(self.fp()["model"]["heater"], 0)
         self.dev.cloud["heater"][1] = 1
         self.assertEqual(self.poll()["heater"], 1)
