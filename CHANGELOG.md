@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.3.0b1
+
+- New heater controls, matching the Napoleon app: **Off · Manual · Thermostat**. Manual has four
+  levels, Fan only, Low, High and Boost (a 2x2 grid on small phones), each with one line of help.
+  Thermostat sets a room target from 18 to 27 °C with − and +; the target is sent 0.7 s after the
+  last tap, and "Lowest"/"Highest" show at the ends. The old Boost switch and Eco note are gone.
+- The thermostat is now part of the heater's mode. A thermostat turned on in the Napoleon app
+  shows as Thermostat and its target (it used to show the heater as off, bdh-app-fireplace#10).
+  The thermostat's raw value is the target minus 17 (1..10 = 18..27 °C, 0 = off; recorded live),
+  which needs pynapoleon 0.0.7. The old 18-23 °C range is gone.
+- Every heat change writes one property (Fan only `heater=1`, Low `eco_mode=1`, High `heater=2`,
+  Boost `boost_mode=1`, Thermostat `set_temperature`); the fireplace turns the other modes off
+  itself. Off sets the active one back to 0. If the fireplace reports two at once for a moment, the
+  thermostat shows first, then Boost, Low, High and Fan only.
+- With the flame off, the heat panel says "Heat needs the flame on" and has a Turn flame on button.
+- Temperatures follow the hub's units (°C or °F) on the page and in the voice assistant.
+- Voice assistant: the heater takes off, fan only, low, high or boost, or a thermostat temperature.
+  The separate eco and boost switches are gone.
+- The pending and ordering rules from 1.2.0b7 apply to the heater's mode as a whole.
 ## 1.2.0b8
 
 - Heater Low now turns on the fireplace's Eco mode (`eco_mode=1`), which is what the Napoleon app
@@ -10,10 +29,6 @@
 - The heater's mode is read from all four properties, so Fan only, Low, High and Boost made in the
   Napoleon app show correctly. Off turns off whichever mode is on. Eco and Boost are heater modes,
   not extra switches: turning one on replaces the others.
-- The page tracks a change you just made on the heater's mode, not on the Off / Low / High
-  buttons: Fan only or Boost set in the Napoleon app while your Low is in flight shows at once,
-  and Off lights only when the heat is off (Fan only and Boost light no button).
-- Pins pynapoleon 0.0.6: 0.0.7 changes how the thermostat setpoint is read and written.
 
 ## 1.2.0b7
 

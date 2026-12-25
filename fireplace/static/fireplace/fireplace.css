@@ -64,6 +64,8 @@ body.fp-page{background:#0b0a09;overflow:hidden}
 .fp-lb{position:absolute;top:70px;left:50%;transform:translateX(-50%);white-space:nowrap;font-size:.7rem;
   color:#ddd;background:rgba(0,0,0,.7);padding:2px 8px;border-radius:4px;pointer-events:none}
 .fp-box:not(.fp-on) .fp-puck{opacity:0;pointer-events:none}
+/* With the flame off, Heat stays: its panel says why there's no heat. */
+.fp-box:not(.fp-on) .fp-puck.fp-keep{opacity:1;pointer-events:auto}
 
 .fp-panel{display:none;margin:10px 12px 0;padding:2px 18px 6px;border-radius:10px;background:rgba(127,127,127,.08);
   border:1px solid rgba(127,127,127,.2)}
@@ -74,19 +76,30 @@ body.fp-page{background:#0b0a09;overflow:hidden}
 .fp-rl{font-size:.95rem;width:150px;flex-shrink:0}
 .fp-rv{font-size:.9rem;color:var(--gold);font-weight:700;min-width:48px;text-align:right}
 .fp-sp{flex:1}
-.fp-pair{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);column-gap:40px}
 .fp-range{flex:1;-webkit-appearance:none;appearance:none;height:10px;border-radius:5px;outline:none;
   background:rgba(127,127,127,.35);cursor:pointer;margin:0;touch-action:none}
 .fp-range::-webkit-slider-thumb{-webkit-appearance:none;width:36px;height:36px;border-radius:50%;background:#ffb020;border:2px solid rgba(0,0,0,.4)}
 .fp-range::-moz-range-thumb{width:34px;height:34px;border-radius:50%;background:#ffb020;border:2px solid rgba(0,0,0,.4)}
-.fp-seg{display:flex;flex:1;border-radius:10px;overflow:hidden;border:1px solid var(--line)}
-.fp-seg button{flex:1;background:transparent;border:none;padding:12px 4px;font-size:.95rem;font-weight:600;cursor:pointer;
-  border-right:1px solid var(--line)}
-.fp-seg button:last-child{border-right:none}
-.fp-seg button.fp-act{background:#b5562a;color:#fff}
+/* Heat: Off · Manual · Thermostat, then the level or the room target. Choice chips 12 px apart, styled like presets. */
+.fp-chips{display:grid;gap:12px;flex:1;max-width:720px}
+.fp-chips.c3{grid-template-columns:repeat(3,minmax(0,1fr))}
+.fp-chips.c4{grid-template-columns:repeat(4,minmax(0,1fr))}
+.fp-chip{min-height:56px;padding:6px 10px;border-radius:12px;font-size:1.05rem;font-weight:600;cursor:pointer;text-align:center;
+  background:rgba(127,127,127,.1);border:1px solid rgba(127,127,127,.3);color:var(--t)}
+.fp-chip.fp-act{background:#b5562a;border-color:#b5562a;color:#fff}
+.fp-chip:disabled{background:none;border:1px dashed rgba(127,127,127,.35);color:rgba(255,255,255,.4);cursor:not-allowed}
+.fp-help{margin:-2px 0 4px 164px;font-size:.875rem;line-height:1.35;color:var(--t2)}
+.fp-why{display:flex;align-items:center;gap:16px;margin:4px 0 6px 164px;padding:10px 14px;border-radius:12px;max-width:720px;
+  background:rgba(255,194,74,.08);border:1px solid rgba(255,194,74,.35);color:#ffd9a0;font-size:.95rem}
+.fp-why[hidden]{display:none}
+.fp-why span{flex:1}
+.fp-why button{min-width:180px;height:52px;padding:0 18px;border-radius:12px;font-weight:600;cursor:pointer;
+  border:1px solid #b5562a;background:#b5562a;color:#fff;display:flex;align-items:center;justify-content:center;gap:10px}
 .fp-step{display:flex;align-items:center;gap:12px}
-.fp-step button{width:52px;height:52px;border-radius:10px;border:1px solid var(--line);background:transparent;font-size:1.4rem;cursor:pointer}
-.fp-tv{font-size:1.3rem;font-weight:700;color:var(--gold);min-width:84px;text-align:center}
+.fp-step button{width:52px;height:52px;border-radius:10px;border:1px solid var(--line);background:transparent;font-size:1.4rem;cursor:pointer;color:var(--t)}
+.fp-step button:disabled{color:rgba(255,255,255,.3);border-color:rgba(127,127,127,.25);cursor:not-allowed}
+.fp-tv{font-size:1.3rem;font-weight:700;color:var(--gold);min-width:110px;text-align:center;line-height:1.1}
+.fp-tv small{display:block;font-size:.7rem;font-weight:600;color:var(--t2);letter-spacing:.3px}
 .fp-tog{position:relative;width:64px;height:36px;flex-shrink:0;margin:0}
 .fp-tog input{opacity:0;width:0;height:0}
 .fp-tog span{position:absolute;top:0;left:0;right:0;bottom:0;cursor:pointer;background:rgba(127,127,127,.45);border-radius:18px;transition:background .2s}
@@ -144,10 +157,22 @@ body.fp-page{background:#0b0a09;overflow:hidden}
   .fp-box{flex:none;height:56vw;min-height:180px;margin:0 8px}
   .fp-media{padding:0 10px}
   .fp-rl{width:96px}
-  .fp-pair{grid-template-columns:minmax(0,1fr);row-gap:0}
+  .fp-row.fp-wrap{flex-wrap:wrap}
+  .fp-row.fp-wrap>.fp-rl{width:100%}
+  .fp-chips{flex:1 1 100%;max-width:none}
+  .fp-chip{padding:6px 4px}
+  .fp-help{margin:0 0 6px 0}
+  .fp-why{margin:4px 0 6px 0;flex-wrap:wrap}
+  .fp-why span{flex-basis:100%}
+  .fp-why button{flex:1 1 100%}
   .fp-presets{flex-wrap:wrap}
   .fp-presets button{flex-basis:calc(50% - 6px)}
   .fp-puck{width:48px;height:48px;margin:-24px 0 0 -24px;font-size:20px}
   .fp-lb{top:52px}
   .fp-tabs{flex-wrap:wrap}
+}
+/* Small phones: the four levels go 2x2. */
+@media (max-width:480px){
+  .fp-chips.c4{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .fp-chips.c3{grid-template-columns:minmax(0,.8fr) minmax(0,1fr) minmax(0,1.35fr)}
 }

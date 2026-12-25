@@ -30,8 +30,8 @@ SAVE_PRESET = "save_preset"
 NOT_CONFIGURED = "The fireplace isn't set up yet: an admin needs to enter the Napoleon account in Settings."
 NO_FIREPLACES = "There are no fireplaces on the Napoleon account."
 
-HEATER = {"off": 0, "low": 1, "high": 2}
-#: What the assistant says for each heater mode (service.heat_of).
+HEATER = {"off": "off", "fan only": "fan", "low": "low", "high": "high", "boost": "boost"}
+#: What the assistant says for each heater level (service.heat_of).
 HEAT_NAMES = {"off": "off", "fan": "fan only", "low": "low", "high": "high", "boost": "boost"}
 #: The page's colour swatches (fireplace-core.js SWATCHES), by name.
 COLOURS = {
@@ -95,9 +95,9 @@ def tools(mode=None):
             else "It's saved as a house preset every guest can use.")
     return [
         Tool(GET_STATUS, "Fireplace status",
-             "Whether each fireplace is on, and its heater, set temperature, flame height and "
-             "colours, ember bed, top light, preset and eco/boost. Use it to answer questions about "
-             "the fireplace before changing anything.",
+             "Whether each fireplace is on, and its heater (off, a level, or the thermostat and its "
+             "target), flame height and colours, ember bed, top light and preset. Use it to answer "
+             "questions about the fireplace before changing anything.",
              params=_params({}, fp), modes=ALL_MODES, readonly=True),
         Tool(SET_POWER, "Fireplace on/off",
              "Turn a fireplace on or off. Turning on lights the flames as they were last set. "
@@ -106,15 +106,13 @@ def tools(mode=None):
                             fp, required=["on"]),
              modes=ALL_MODES),
         Tool(SET_HEAT, "Fireplace heat",
-             "Set the fireplace heater (off, low or high), its target room temperature in °C, and eco "
-             "or boost mode. Eco is the same as low; boost is full heat with extra blower for 30 minutes. "
-             "Setting the heater, eco or boost turns the fireplace on; the temperature needs it on already.",
+             "Set the fireplace heater: a level (fan only: blower, no heat; low: half heat; high: full "
+             "heat; boost: full heat, extra blower for 30 min), the thermostat with a target room "
+             f"temperature ({service.MIN_T}-{service.MAX_T} °C), or off. Any heat turns the fireplace on.",
              params=_params({
-                 "heater": {"type": "string", "enum": list(HEATER), "description": "Heater level"},
+                 "heater": {"type": "string", "enum": list(HEATER), "description": "Heater level, or off"},
                  "temperature": level(service.MIN_T, service.MAX_T,
-                                      "Target temperature in whole °C; convert from °F if the guest uses it"),
-                 "eco": {"type": "boolean", "description": "Eco mode: the heater on half power (same as low)"},
-                 "boost": {"type": "boolean", "description": "Boost mode: full heat, extra blower for 30 min"},
+                                      "Thermostat target in whole °C; convert from °F if the guest uses it"),
              }, fp),
              modes=ALL_MODES),
         Tool(SET_FLAMES, "Fireplace flames",
@@ -194,13 +192,19 @@ def _top_text(m) -> str:
     return f"top light {_colour_name(m['top_rgb'])}"
 
 
+def _temp(c) -> str:
+    try:
+        from bdh_sdk.units import Units
+
+        return Units(service.units()).temp_text(c)
+    except ImportError:  # pragma: no cover - SDKs without units
+        return f"{c}°C"
+
+
 def _heat_text(m) -> str:
-    heat = m["heat"]
-    setpoint = "" if m["setpoint"] is None else f" set to {m['setpoint']}°C"
-    text = f"heater {HEAT_NAMES[heat]}"
-    if heat == "off":
-        return text + (f" (thermostat{setpoint})" if setpoint else "")
-    return text + ("" if heat == "fan" else setpoint)
+    if m["setpoint"] is not None:
+        return f"heater on the thermostat, set to {_temp(m['setpoint'])}"
+    return f"heater {HEAT_NAMES[m['heat']]}"
 
 
 def _flames_text(m) -> str:
@@ -320,15 +324,15 @@ def _set_power(data, args):
 def _set_heat(data, args):
     f = _one(data, args)
     many = len(data["fireplaces"]) > 1
-    steps = []
-    if "heater" in args:
-        steps.append(("heater", HEATER[args["heater"]]))
     if "temperature" in args:
-        steps.append(("temp", args["temperature"]))
-    steps += [(name, args[name]) for name in ("eco", "boost") if name in args]
+        # A target means the thermostat (it replaces a level given alongside it).
+        steps = [("temp", args["temperature"])]
+    elif "heater" in args:
+        steps = [("heat", HEATER[args["heater"]])]
+    else:
+        steps = []
     m = _run_steps(f, many, steps)["model"]
-    setpoint = "" if m["setpoint"] is None else f", set to {m['setpoint']}°C"
-    return f"{_cap(_label(f, many))}: heater {HEAT_NAMES[m['heat']]}{setpoint}."
+    return f"{_cap(_label(f, many))}: {_heat_text(m)}."
 
 
 def _set_flames(data, args):

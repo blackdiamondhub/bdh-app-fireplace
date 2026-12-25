@@ -51,6 +51,31 @@ test('touch targets are at least 44px', () => {
   assert.ok(px('.fp-row', 'min-height') >= 44);
 });
 
+test('heat chips: 56 px tall, 8+ px apart, and the four levels go 2x2 on small phones', () => {
+  const px = (sel, prop) => parseInt(rule(sel).match(new RegExp('(?:^|;)' + prop + ':(\\d+)px'))[1], 10);
+  assert.ok(px('.fp-chip', 'min-height') >= 56);
+  assert.ok(px('.fp-chips', 'gap') >= 8);
+  assert.match(rule('.fp-chips.c3'), /repeat\(3,/);
+  assert.match(rule('.fp-chips.c4'), /repeat\(4,/);
+  const small = css.slice(css.indexOf('@media (max-width:480px)'));
+  assert.ok(small.length > 30, 'no 480 px media query');
+  assert.match(small, /^@media \(max-width:480px\)\{\s*\.fp-chips\.c4\{grid-template-columns:repeat\(2,/);
+  // Three modes and four levels, each a radio chip.
+  assert.match(js, /fp-chips c3[\s\S]*data-mode/);
+  assert.match(js, /fp-chips c4[\s\S]*data-level/);
+  assert.deepEqual(core.LEVELS, ['fan', 'low', 'high', 'boost']);
+});
+
+test('v5 copy, and the old Boost switch and Eco note are gone', () => {
+  assert.match(js, /"Turning the flame off also turns the heater off\."/);
+  assert.match(js, /Heat needs the flame on\./);
+  assert.match(js, /Turn flame on/);
+  assert.match(js, /<small>Highest<\/small>/);
+  assert.match(js, /<small>Lowest<\/small>/);
+  assert.doesNotMatch(js + css, /fp-btog|fp-boost|fp-seg|data-heater|°C"/);
+  assert.doesNotMatch(js, /\bEco\b/);
+});
+
 test('the flames use FlameRenderer at the measured kiosk settings', () => {
   assert.match(js, /new window\.FlameRenderer\([^{]*\{[^}]*scale: 0\.8, maxFps: 30/);
   assert.doesNotMatch(js + coreSrc, /getContext\(/, 'no hand-rolled WebGL');
@@ -81,13 +106,13 @@ test('every action the page sends is one the server accepts and the card handles
   const levels = [...service.match(/LEVELS = \{([\s\S]*?)\n\}/)[1].matchAll(/"(\w+)": \(/g)].map((m) => m[1]);
   const flags = [...service.match(/FLAGS = \{([\s\S]*?)\n\}/)[1].matchAll(/"(\w+)": \(/g)].map((m) => m[1]);
   const accepted = new Set([...actions.matchAll(/"(\w+)"/g)].map((m) => m[1]).concat(levels, flags));
-  const sent = new Set(['power', 'heater', 'temp', 'favourite']);
+  const sent = new Set(['power', 'heat', 'temp', 'favourite']);
   for (const m of js.matchAll(/(?:slider|tog|swatches)\("(\w+)"/g)) sent.add(m[1]);
   for (const a of sent) {
     assert.ok(accepted.has(a), `server doesn't accept ${a}`);
     assert.match(coreSrc, new RegExp(`case "${a}":`), `CardState.act doesn't handle ${a}`);
   }
-  assert.ok(sent.size >= 15, [...sent].join(','));
+  assert.ok(sent.size >= 13, [...sent].join(','));
 });
 
 test('every Font Awesome icon used exists in the hub (6.0.0-beta3, solid)', () => {

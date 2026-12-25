@@ -43,27 +43,26 @@
     return Object.assign({}, m, { ember_bri: ((m.ember_bri || 0) * 5) / (m.ember_max || EMBER_MAX) });
   }
 
-  // The heater is one mode (service.HEAT_MODES) read from several properties. The page's
-  // heater / eco / boost fields all follow it, so a pending change is tracked on the mode:
-  // Fan only or Boost set elsewhere is a different mode, never "Off".
-  const HEATER_HEAT = { 0: "off", 1: "low", 2: "high" };
-  const HEAT_HEATER = { low: 1, high: 2 };
-  function heatFields(heat) {
-    return { heater: HEAT_HEATER[heat] || 0, eco: heat === "low", boost: heat === "boost" };
-  }
-  /** Which Off / Low / High button is lit: none for Fan only or Boost. */
-  function heaterButton(m) {
-    if (m.heat === "off") return 0;
-    return HEAT_HEATER[m.heat] || null;
+  // °C on the hub's units: "metric" or "imperial" (bdh_sdk.units). Whole degrees.
+  const toUnits = (c, units) => (units === "imperial" ? Math.round((c * 9) / 5 + 32) : c);
+  const tempText = (c, units) => (c == null ? "–" : `${toUnits(c, units)}°${units === "imperial" ? "F" : "C"}`);
+
+  // The heater's one value (service.heat_of): off, fan, low, high, boost or thermo:<°C>.
+  const LEVELS = ["fan", "low", "high", "boost"];
+  const THERMO = "thermo:";
+  function heatParts(heat) {
+    if (typeof heat === "string" && heat.startsWith(THERMO)) {
+      return { mode: "thermo", level: null, setpoint: +heat.slice(THERMO.length) };
+    }
+    return LEVELS.includes(heat) ? { mode: "manual", level: heat, setpoint: null } : { mode: "off", level: null, setpoint: null };
   }
 
-  function statusText(m) {
+  function statusText(m, units) {
     if (!m.available) return "Unavailable";
     if (!m.power) return "Off";
-    // heater: the Off/Low/High buttons (Low is Eco); Fan only and Boost light none of them.
-    const level = m.heater ? (m.heater === 2 ? "High" : "Low") : m.heat === "boost" ? "Boost" : null;
-    const heat = level ? `Heat <b>${level}</b> · ${m.setpoint == null ? "–" : m.setpoint}°C`
-      : m.heat === "fan" ? "<b>Fan only</b>" : "Heater off";
+    const LV = { fan: "<b>Fan only</b>", low: "Heater <b>Low</b>", high: "Heater <b>High</b>", boost: "Heater <b>Boost</b>" };
+    const heat = m.mode === "thermo" ? `<b>Thermostat</b> ${tempText(m.setpoint, units)}`
+      : m.mode === "manual" ? LV[m.level] : "Heater off";
     return `<b>On</b> · Flame ${m.flame_speed}/5 · ${heat}`;
   }
 
@@ -85,6 +84,9 @@
       this._pending = {};
       this._timers = {};
       this.panel = null;
+      // What the Manual and Thermostat chips go back to: the last level / target seen.
+      this.lastLevel = "low";
+      this.lastSetpoint = null;
     }
 
     /** A snapshot from the server; `seq` is nextSeq() taken when its request started. A snapshot
@@ -121,7 +123,9 @@
         else delete this._pending[k];
       }
       if (!m.power) m.heat = "off";
-      if (m.heat !== undefined) Object.assign(m, heatFields(m.heat));
+      Object.assign(m, heatParts(m.heat));
+      if (m.level) this.lastLevel = m.level;
+      if (m.setpoint != null) this.lastSetpoint = m.setpoint;
       return m;
     }
 
@@ -197,35 +201,39 @@
       switch (action) {
         case "power":
           this._optimistic("power", !m.power);
-          if (m.power) this.panel = null;
+          if (m.power && this.panel !== "heat") this.panel = null; // Heat stays open: it says how to get heat back
           this._call("power", !m.power, ["power"]);
           break;
-        case "heater":
-        case "eco":
-        case "boost": {
-          // All three change the one heater mode (the server writes one property and the
-          // fireplace turns the others off). Turning Eco or Boost off is Off only when that's
-          // the mode showing, as on the server.
-          let want;
-          if (action === "heater") want = HEATER_HEAT[value];
-          else {
-            const mode = action === "eco" ? "low" : "boost";
-            want = value ? mode : m.heat === mode ? "off" : m.heat;
-          }
-          if (want !== undefined && want !== m.heat) this._optimistic("heat", want);
-          if (want && want !== "off" && !m.power) this._optimistic("power", true);
-          this._call(action, value, ["heat", "power"]);
+        case "heat": {
+          // value: off, a level (fan/low/high/boost), "manual" (the last level) or "thermo"
+          // (the thermostat at its last target). One property is written; the fireplace turns
+          // the other modes off itself.
+          let v = value;
+          if (v === "manual") v = this.lastLevel || "low";
+          if (v === "thermo") return this.act("temp", 0);
+          if (v !== "off" && !LEVELS.includes(v)) return;
+          this._clearTimeout(this._timers.temp); // a pending ± would undo this
+          if (sameVal(m.heat, v)) return;
+          this._optimistic("heat", v);
+          if (v !== "off" && !m.power) this._optimistic("power", true);
+          this._call("heat", v, ["heat", "power"]);
           break;
         }
         case "temp": {
-          const base = m.setpoint == null ? m.minT : m.setpoint;
-          // The fireplace can report a setpoint past what can be written (24 °C set on the
-          // fireplace itself, maxT 23): keep showing it, and don't let + turn it down.
-          if (value > 0 && base >= m.maxT) return;
-          if (value < 0 && m.setpoint != null && base <= m.minT) return;
-          const next = clamp(base + value * m.stepT, m.minT, m.maxT);
-          this._optimistic("setpoint", next);
-          this._debounced("temp", () => this._call("temp", next, ["setpoint"]), 700);
+          // value: -1 / +1 a step, or 0 for the thermostat at its last target. Sent after a
+          // 0.7 s pause, so a run of taps is one write.
+          const cur = m.setpoint != null ? m.setpoint : this.lastSetpoint != null ? this.lastSetpoint : m.minT;
+          if (value === 0 && m.mode === "thermo") return;
+          // The fireplace can report a target past what can be chosen here: keep showing it, and
+          // don't let + turn it down.
+          if (value > 0 && cur >= m.maxT) return;
+          if (value < 0 && m.setpoint != null && cur <= m.minT) return;
+          const next = clamp(cur + Math.sign(value) * m.stepT, m.minT, m.maxT);
+          this._optimistic("heat", THERMO + next);
+          if (!m.power) this._optimistic("power", true);
+          const send = () => this._call("temp", next, ["heat", "power"]);
+          if (value === 0) send(); // the Thermostat chip: at once
+          else this._debounced("temp", send, 700);
           break;
         }
         case "flame_speed":
@@ -295,8 +303,8 @@
     });
   }
 
-  const api = { CardState, PENDING_MS, IN_FLIGHT_MS, nextSeq, EMBER_MAX, PRESETS, SWATCHES, MEDIA, LOOK_KEYS, clamp, hexToRgb, rgbToHex,
-    sameVal, rendererModel, statusText, lookMatches, heatFields, heaterButton };
+  const api = { CardState, PENDING_MS, IN_FLIGHT_MS, nextSeq, EMBER_MAX, PRESETS, SWATCHES, MEDIA, LOOK_KEYS, LEVELS, clamp, hexToRgb, rgbToHex,
+    sameVal, rendererModel, statusText, lookMatches, heatParts, toUnits, tempText };
   root.FireplaceCore = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof window !== "undefined" ? window : globalThis);
