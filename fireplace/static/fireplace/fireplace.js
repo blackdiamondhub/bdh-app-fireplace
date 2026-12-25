@@ -102,7 +102,8 @@
     boost: "Full heat, extra blower for 30 min.",
   };
   const MODE_HELP = "Manual and Thermostat cancel each other: choosing one turns the other off.";
-  const FLAME_OFF_HELP = "Turning the flame off also turns the heater off.";
+  // No claim about what flame Off does to the heat properties: that isn't confirmed (#10).
+  const FLAME_OFF_HELP = "Turn the flame on to use the heater.";
 
   function build(dsn) {
     destroyUi();

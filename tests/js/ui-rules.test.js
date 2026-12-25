@@ -67,7 +67,10 @@ test('heat chips: 56 px tall, 8+ px apart, and the four levels go 2x2 on small p
 });
 
 test('v5 copy, and the old Boost switch and Eco note are gone', () => {
-  assert.match(js, /"Turning the flame off also turns the heater off\."/);
+  assert.match(js, /"Turn the flame on to use the heater\."/);
+  // Unconfirmed: what flame Off does to the heat, and Boost ending on its own (#10 review).
+  assert.doesNotMatch(js, /also turns the heater off|turns? (the )?heat(er)? off/i);
+  assert.doesNotMatch(js, /(ends|stops|switches back|falls back)[^"]*30 min/i);
   assert.match(js, /Heat needs the flame on\./);
   assert.match(js, /Turn flame on/);
   assert.match(js, /<small>Highest<\/small>/);
