@@ -29,6 +29,7 @@
   const cards = {}; // dsn -> CardState
   let ui = null; // the built card for `current`
   let pollTimer = null;
+  let appliedSeq = 0; // nextSeq() of the poll whose reply the page shows
   let toastTimer = null;
 
   function toast(msg) {
@@ -366,8 +367,11 @@
     emptyEl.querySelector("p").textContent = msg;
   }
 
-  // `seq`: nextSeq() taken when the request for `next` started; an older reply is dropped.
+  // `seq`: nextSeq() taken when the request for `next` started. A reply to a poll that started
+  // before the one shown is older: drop it before it touches anything on the page.
   function apply(next, seq) {
+    if (seq < appliedSeq) return;
+    appliedSeq = seq;
     data = next;
     bannerEl.hidden = !(data.error && data.fireplaces.length);
     bannerEl.textContent = data.error || "";
