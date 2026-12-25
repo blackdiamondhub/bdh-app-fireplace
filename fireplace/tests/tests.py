@@ -1458,3 +1458,13 @@ class OverlapTests(Fresh, SimpleTestCase):
         with self.assertRaises(cloud.CloudError):
             service.act(LIVING, "flame_speed", 5)
         self.assertEqual(self.fp()["model"]["flame_speed"], 3)
+
+class CeilingTests(Fresh, SimpleTestCase):
+    def test_a_setpoint_past_the_writable_ceiling_still_shows(self):
+        """24 °C set on the fireplace itself is shown as 24, not clamped to the 23 BDH can write."""
+        self.living.cloud.setpoint_c = 24
+        self.assertGreater(24, service.MAX_T)
+        self.assertEqual(self.fp()["model"]["setpoint"], 24)
+        with self.assertRaises(service.Invalid):
+            service.act(LIVING, "temp", 24)
+        self.assertEqual(self.living.calls, [])

@@ -343,3 +343,24 @@ test('a poll that started before a newer snapshot is dropped', async () => {
   h.advance(core.PENDING_MS + 1);
   assert.equal(h.card.model().heater, 1);
 });
+
+test('+ past the writable ceiling does nothing; the recorded 24 °C still shows', () => {
+  const h = harness({ setpoint: 24 });
+  h.card.act('temp', 1);
+  assert.equal(h.card.model().setpoint, 24);
+  h.advance(700);
+  assert.deepEqual(h.sent, []);
+  assert.equal(h.changes, 0);
+  h.card.act('temp', -1); // - still works, and goes down from what's shown
+  assert.equal(h.card.model().setpoint, 23);
+  h.advance(700);
+  assert.deepEqual(h.sent, [['temp', 23]]);
+  const top = harness({ setpoint: 23 });
+  top.card.act('temp', 1);
+  top.advance(700);
+  assert.deepEqual(top.sent, []);
+  const bottom = harness({ setpoint: 18 });
+  bottom.card.act('temp', -1);
+  bottom.advance(700);
+  assert.deepEqual(bottom.sent, []);
+});

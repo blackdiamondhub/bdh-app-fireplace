@@ -171,6 +171,10 @@
           break;
         case "temp": {
           const base = m.setpoint == null ? m.minT : m.setpoint;
+          // The fireplace can report a setpoint past what can be written (24 °C set on the
+          // fireplace itself, maxT 23): keep showing it, and don't let + turn it down.
+          if (value > 0 && base >= m.maxT) return;
+          if (value < 0 && m.setpoint != null && base <= m.minT) return;
           const next = clamp(base + value * m.stepT, m.minT, m.maxT);
           this._optimistic("setpoint", next);
           this._debounced("temp", () => this._call("temp", next, ["setpoint"]), 700);
