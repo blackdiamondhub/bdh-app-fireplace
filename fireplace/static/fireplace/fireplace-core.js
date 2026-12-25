@@ -67,7 +67,10 @@
       const m = Object.assign({}, this.server || { available: false, power: false });
       const now = this.opts.now();
       for (const [k, p] of Object.entries(this._pending)) {
-        if (now > p.until || sameVal(m[k], p.value)) delete this._pending[k];
+        // A pending value only hides a server value from before it was set; any other server
+        // value is a newer change made elsewhere (the Napoleon app, the remote) and wins.
+        const stale = p.stale.some((v) => sameVal(m[k], v));
+        if (now > p.until || sameVal(m[k], p.value) || !stale) delete this._pending[k];
         else m[k] = p.value;
       }
       if (!m.power) m.heater = 0;
@@ -75,7 +78,14 @@
     }
 
     _optimistic(key, value) {
-      this._pending[key] = { value, until: this.opts.now() + PENDING_MS };
+      const prev = this._pending[key];
+      const stale = prev ? prev.stale.concat([prev.value]) : [];
+      stale.push(this.server ? this.server[key] : undefined);
+      this._pending[key] = {
+        value,
+        until: this.opts.now() + PENDING_MS,
+        stale: stale.filter((v) => !sameVal(v, value)),
+      };
     }
 
     _debounced(key, fn, ms = 400) {

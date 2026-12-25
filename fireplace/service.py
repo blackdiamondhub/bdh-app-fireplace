@@ -3,7 +3,8 @@
 The worker (and the page, when the worker is late) polls the Napoleon cloud
 into a snapshot; the page and the homepage read that snapshot. Every write is
 remembered for ``PENDING_S`` seconds so a poll that still carries the old
-value (the cloud lags a few seconds) doesn't snap the UI back.
+value (the cloud lags a few seconds) doesn't snap the UI back. A poll showing
+any *other* value is a change made outside the app, and it wins at once.
 """
 from __future__ import annotations
 
@@ -106,7 +107,8 @@ _poll_lock = threading.Lock()
 _entries: dict[str, Entry] = {}
 _polled_at: float | None = None  # last attempt, ok or not
 _error: str | None = None
-_pending: dict[str, dict[str, tuple[object, float]]] = {}
+# dsn -> field -> (written value, until, values a lagging poll may still show)
+_pending: dict[str, dict[str, tuple[object, float, frozenset]]] = {}
 _last_viewer: float | None = None
 
 # Owned by the cloud loop thread: pynapoleon Fireplace objects by dsn.
@@ -266,15 +268,21 @@ def ensure_fresh(max_age: float) -> None:
 # ── state shaping ──
 
 def _effective(entry: Entry):
-    """The polled state with unexpired pending writes laid over it."""
+    """The polled state with unexpired pending writes laid over it.
+
+    A pending write only hides a poll that still shows a value from *before*
+    it (the cloud lags a few seconds). Any other value is a newer change made
+    outside this app (the Napoleon app, the remote) and wins at once.
+    """
     now = cloud.clock()
     state = entry.state
     pend = _pending.get(entry.dsn)
     if not pend:
         return state
     over = {}
-    for field, (value, until) in list(pend.items()):
-        if now > until or getattr(state, field, None) == value:
+    for field, (value, until, stale) in list(pend.items()):
+        polled = getattr(state, field, None)
+        if now > until or polled == value or polled not in stale:
             del pend[field]
         else:
             over[field] = value
@@ -615,6 +623,7 @@ def act(dsn, action, value) -> dict:
     entry = _entry(dsn)
     with _lock:
         steps = plan(_effective(entry), action, value)
+        polled = entry.state  # what the cloud showed before this write
     if steps:
         async def run(client):
             fp = await _fireplace(client, dsn)
@@ -631,7 +640,14 @@ def act(dsn, action, value) -> dict:
         with _lock:
             pend = _pending.setdefault(dsn, {})
             for _, _, field, new in steps:
-                pend[field] = (new, until)
+                # Values a lagging poll may still show: the one before this
+                # write, and those of any earlier writes still in flight.
+                stale = {getattr(polled, field, None)}
+                if field in pend:
+                    prev, _, prev_stale = pend[field]
+                    stale |= prev_stale | {prev}
+                stale.discard(new)
+                pend[field] = (new, until, frozenset(stale))
             entry = _entries.get(dsn) or entry
             entry.state = new_state
             _entries[dsn] = entry

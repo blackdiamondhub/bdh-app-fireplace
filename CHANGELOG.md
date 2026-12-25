@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.2.0b7
+
+- Changes made outside the app (the Napoleon app, the remote) show on the next poll. The heater
+  setpoint was never read (pynapoleon 0.0.5 lost `set_temperature`), so it always showed "–" and
+  setpoint changes made elsewhere never appeared; this needs pynapoleon 0.0.6.
+- A change you just made only hides a poll that still shows the value from before it. If the
+  fireplace reports a different value (changed elsewhere meanwhile), that shows at once instead of
+  being hidden for up to 12 s. This applies to the page and the server.
+
 ## 1.2.0b6
 
 - The background worker survives any error in a poll (for example the hub restarting while the

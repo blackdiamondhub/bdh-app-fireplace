@@ -1189,3 +1189,178 @@ class WorkerSurvivesEveryPollFailureTests(Fresh, SimpleTestCase):
         text = "\n".join(logs.output)
         self.assertIn("BrokerError", text)
         self.assertNotIn("RemoteDisconnected", text)
+
+# ── bdh-app-fireplace#10: changes made outside BDH ──
+#
+# FakeFireplace above fakes pynapoleon's *decoded* state, so it can't catch a
+# property pynapoleon never decodes (set_temperature was read as None because
+# ayla-iot-unofficial renames it). These tests run the real pynapoleon
+# Fireplace over the real Ayla Device, fed raw properties.json payloads; the
+# Napoleon app or the remote changing a wire property is a write to
+# ``RawDevice.cloud``.
+
+from ayla_iot_unofficial.device import Device as AylaDevice  # noqa: E402
+from pynapoleon.device import Fireplace as NapoleonFireplace  # noqa: E402
+
+RAW = {  # wire name -> (base_type, raw value); decodes to a lit Living Room
+    "power_on_off": ("boolean", 1), "flame_speed": ("integer", 3),
+    "orange_flame": ("integer", 3), "yellow_flame": ("integer", 3),  # wire 5-n
+    "heater": ("integer", 0), "set_temperature": ("integer", 3),  # 21 °C
+    "eco_mode": ("boolean", 0), "boost_mode": ("boolean", 0),
+    "ember_bed_red": ("integer", 255), "ember_bed_green": ("integer", 90), "ember_bed_blue": ("integer", 30),
+    "ember_bed_brightness": ("integer", 3), "ember_bed_cycling": ("boolean", 0),
+    "top_light_red": ("integer", 0), "top_light_green": ("integer", 0), "top_light_blue": ("integer", 0),
+    "top_light_cycling": ("boolean", 0), "current_viewing_favourites": ("string", "campfirewarmth"),
+    "heater_status": ("boolean", None), "current_temp_c": ("integer", 20),
+}
+
+# (wire name, raw value set outside BDH, model key, what the page must show)
+OUTSIDE_CHANGES = [
+    ("heater", 1, "heater", 1),
+    ("heater", 2, "heater", 2),
+    ("set_temperature", 1, "setpoint", 19),
+    ("set_temperature", 5, "setpoint", 23),
+    ("power_on_off", 0, "power", False),
+    ("flame_speed", 5, "flame_speed", 5),
+    ("orange_flame", 1, "orange", 4),
+    ("yellow_flame", 5, "yellow", 0),
+    ("eco_mode", 1, "eco", True),
+    ("boost_mode", 1, "boost", True),
+    ("ember_bed_red", 7, "ember_rgb", [7, 90, 30]),
+    ("ember_bed_brightness", 1, "ember_bri", 1),
+    ("ember_bed_cycling", 1, "ember_cycle", True),
+    ("top_light_blue", 200, "top_rgb", [0, 0, 200]),
+    ("top_light_cycling", 1, "top_cycle", True),
+    ("current_viewing_favourites", "summerday", "favourite", "summerday"),
+]
+
+
+class RawDevice(AylaDevice):
+    """The real Ayla Device; ``async_update`` reads ``cloud`` the way properties.json does."""
+
+    def __init__(self, dsn, name):
+        super().__init__(None, {"dsn": dsn, "key": 1, "oem_model": "napoleon", "model": "AY001",
+                                "mac": "aabbccddeeff", "lan_ip": "192.0.2.9", "product_name": name})
+        self.cloud = {n: [t, v] for n, (t, v) in RAW.items()}
+        self.lag = False  # BDH's writes haven't reached the cloud yet
+
+    async def async_update(self, property_list=None):
+        return self._do_update(property_list is None, [
+            {"property": {"name": n, "base_type": t, "value": v, "direction": "input"}}
+            for n, (t, v) in self.cloud.items()])
+
+
+class _Resp:
+    def __init__(self, body):
+        self.status, self._body = 200, body
+
+    async def text(self):
+        return self._body
+
+    def release(self):
+        pass
+
+
+class RawClient(FakeClient):
+    """A NapoleonClient whose cloud is ``RawDevice``s; writes go through pynapoleon's real encoders."""
+
+    def __init__(self, devices):
+        self.devices = {d.serial_number: d for d in devices}
+        super().__init__([NapoleonFireplace(self, d) for d in devices])
+
+    async def ayla_request(self, method, url, json=None, **kw):
+        if method == "post":
+            for dp in json["batch_datapoints"]:
+                dev = self.devices[dp["dsn"]]
+                if not dev.lag and dp["name"] in dev.cloud:
+                    dev.cloud[dp["name"]][1] = dp["datapoint"]["value"]
+            return _Resp("{}")
+        return _Resp('{"device": {"connection_status": "Online"}}')
+
+
+class OutsideChangeTests(Fresh, SimpleTestCase):
+    """Anything changed in the Napoleon app or on the remote shows after the next poll,
+    and a pending BDH write never hides a newer cloud value."""
+
+    def setUp(self):
+        super().setUp()
+        self.dev = RawDevice(LIVING, "Living Room")
+        self.client = RawClient([self.dev])  # the client factory hands out self.client
+        service.state(max_age=0)
+
+    def poll(self, seconds=service.FAST_POLL):
+        self.tick(seconds)
+        return service.state(max_age=0)["fireplaces"][0]["model"]
+
+    def test_every_field_decodes(self):
+        m = self.fp()["model"]
+        self.assertEqual(
+            {k: m[k] for k in ("power", "heater", "setpoint", "flame_speed", "orange", "yellow", "eco", "boost",
+                                "ember_rgb", "ember_bri", "ember_cycle", "top_rgb", "top_cycle", "favourite")},
+            {"power": True, "heater": 0, "setpoint": 21, "flame_speed": 3, "orange": 2, "yellow": 2,
+             "eco": False, "boost": False, "ember_rgb": [255, 90, 30], "ember_bri": 3, "ember_cycle": False,
+             "top_rgb": [0, 0, 0], "top_cycle": False, "favourite": "campfirewarmth"})
+
+    def test_every_written_property_is_covered(self):
+        from pynapoleon import const
+        writable = set(const.SET_PROPERTY_NAMES.values()) - set(const.SCHEDULE_PROPS) - {"favourite_active"}
+        rgb = {f"{p}_{c}" for p in ("ember_bed", "top_light") for c in ("red", "green", "blue")}
+        covered = {w for w, *_ in OUTSIDE_CHANGES} | rgb  # one channel per colour is enough
+        self.assertLessEqual(writable, covered, sorted(writable - covered))
+
+    def test_outside_change_shows_on_the_next_poll(self):
+        for wire, raw, key, shown in OUTSIDE_CHANGES:
+            with self.subTest(wire=wire, raw=raw):
+                before = self.poll()
+                self.dev.cloud[wire][1] = raw
+                after = self.poll()
+                self.assertEqual(after[key], shown)
+                self.dev.cloud[wire][1] = RAW[wire][1]
+                self.assertEqual(self.poll(), before)
+
+    def test_heater_turned_on_in_the_napoleon_app_shows_then_bdh_turns_it_off(self):
+        # 2026-12-24 at Sun Peaks, replayed.
+        self.assertEqual(self.fp()["model"]["heater"], 0)
+        self.dev.cloud["heater"][1] = 1
+        self.assertEqual(self.poll()["heater"], 1)
+        self.assertEqual(service.act(LIVING, "heater", 0)["model"]["heater"], 0)
+        self.assertEqual(self.dev.cloud["heater"][1], 0)
+        self.assertEqual(self.poll()["heater"], 0)
+
+    def test_a_pending_write_never_hides_a_newer_cloud_value(self):
+        cases = [  # action, value, wire, raw set outside BDH, model key, shown
+            ("heater", 1, "heater", 2, "heater", 2),
+            ("heater", 2, "heater", 1, "heater", 1),
+            ("temp", 22, "set_temperature", 1, "setpoint", 19),
+            ("flame_speed", 5, "flame_speed", 1, "flame_speed", 1),
+            ("orange", 4, "orange_flame", 4, "orange", 1),
+            ("yellow", 0, "yellow_flame", 1, "yellow", 4),
+            ("ember_rgb", [1, 2, 3], "ember_bed_red", 9, "ember_rgb", [9, 90, 30]),
+            ("ember_bri", 4, "ember_bed_brightness", 1, "ember_bri", 1),
+            ("top_rgb", [4, 5, 6], "top_light_red", 200, "top_rgb", [200, 0, 0]),
+            ("favourite", "summerday", "current_viewing_favourites", "partytime", "favourite", "partytime"),
+        ]
+        for action, value, wire, raw, key, shown in cases:
+            with self.subTest(action=action, value=value):
+                self.dev.cloud = {n: [t, v] for n, (t, v) in RAW.items()}
+                self.tick(service.PENDING_S + 1)
+                before = self.poll()
+                self.dev.lag = True
+                written = service.act(LIVING, action, value)["model"][key]
+                self.assertNotEqual(written, before[key])
+                # The cloud still shows the old value: the write is in flight.
+                self.assertEqual(self.poll(1)[key], written)
+                # Changed in the Napoleon app meanwhile: that wins on the next poll.
+                self.dev.cloud[wire][1] = raw
+                self.assertEqual(self.poll(1)[key], shown)
+                self.dev.lag = False
+
+    def test_rapid_low_then_high_survives_a_lagging_poll(self):
+        self.dev.lag = True
+        service.act(LIVING, "heater", 1)
+        service.act(LIVING, "heater", 2)
+        self.assertEqual(self.poll(1)["heater"], 2)  # cloud still 0
+        self.dev.cloud["heater"][1] = 1  # Low landed, High not yet
+        self.assertEqual(self.poll(1)["heater"], 2)
+        self.dev.cloud["heater"][1] = 2
+        self.assertEqual(self.poll(1)["heater"], 2)

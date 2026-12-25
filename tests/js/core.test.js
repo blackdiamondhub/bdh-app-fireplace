@@ -216,3 +216,59 @@ test('which saved preset is showing', () => {
   const cycling = Object.assign({}, COZY.look, { ember_cycle: true });
   assert.ok(core.lookMatches(Object.assign({}, showing, { ember_cycle: true, ember_rgb: [1, 2, 3] }), cycling));
 });
+// Bug class (bdh-app-fireplace#10): a change made outside BDH (the Napoleon app, the remote) must
+// show on the next poll; a pending optimistic value may only hide a server value from *before* it.
+const OUTSIDE = [
+  // [action, value, key, before, outside change]
+  ['heater', 1, 'heater', 0, 2],
+  ['heater', 0, 'heater', 1, 2],
+  ['temp', 1, 'setpoint', 21, 19],
+  ['flame_speed', 5, 'flame_speed', 3, 1],
+  ['orange', 4, 'orange', 2, 0],
+  ['yellow', 4, 'yellow', 2, 1],
+  ['ember_bri', 1, 'ember_bri', 4, 3],
+  ['ember_rgb', [1, 2, 3], 'ember_rgb', [255, 90, 30], [9, 9, 9]],
+  ['top_rgb', [4, 5, 6], 'top_rgb', [0, 0, 0], [7, 7, 7]],
+  ['eco', true, 'eco', false, null],
+  ['boost', true, 'boost', false, null],
+  ['ember_cycle', true, 'ember_cycle', false, null],
+  ['top_cycle', true, 'top_cycle', false, null],
+  ['favourite', 'summerday', 'favourite', null, 'partytime'],
+];
+
+for (const [action, value, key, before, outside] of OUTSIDE) {
+  test(`pending ${key} hides a lagging poll but not a newer outside change`, () => {
+    const h = harness({ [key]: before });
+    h.card.act(action, value);
+    const shown = h.card.model()[key];
+    assert.notDeepEqual(shown, before);
+    // The server still shows the value from before the write: the write is in flight.
+    h.card.setServer(model({ [key]: before }));
+    assert.deepEqual(h.card.model()[key], shown);
+    // Changed in the Napoleon app before the write landed: that wins on the next poll.
+    h.card.setServer(model({ [key]: outside }));
+    assert.deepEqual(h.card.model()[key], outside);
+    // ...and stays, even if a later poll goes back to the old value.
+    h.card.setServer(model({ [key]: before }));
+    assert.deepEqual(h.card.model()[key], before);
+  });
+}
+
+test('rapid heater Low then High: a poll still showing Low or Off keeps High', () => {
+  const h = harness({ heater: 0 });
+  h.card.act('heater', 1);
+  h.card.act('heater', 2);
+  for (const lag of [0, 1]) {
+    h.card.setServer(model({ heater: lag }));
+    assert.equal(h.card.model().heater, 2);
+  }
+  h.card.setServer(model({ heater: 2 }));
+  assert.equal(h.card.model().heater, 2);
+});
+
+test('the heater turned on in the Napoleon app shows on the next poll', () => {
+  const h = harness({ heater: 0 });
+  assert.equal(h.card.model().heater, 0);
+  h.card.setServer(model({ heater: 1 }));
+  assert.equal(h.card.model().heater, 1);
+});
