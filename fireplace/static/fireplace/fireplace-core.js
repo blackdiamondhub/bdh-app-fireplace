@@ -130,9 +130,12 @@
     }
 
     _optimistic(key, value) {
-      const prev = this._pending[key];
+      let prev = this._pending[key];
       const stale = prev ? prev.stale.concat([prev.value]) : [];
       stale.push(this.server ? this.server[key] : undefined);
+      // An intent replaced before it was sent (a ± target still in its pause, then a level)
+      // is cancelled and never will be: it's no fallback if this one fails.
+      while (prev && prev.req == null) prev = prev.prev;
       this._pending[key] = {
         value,
         until: this.opts.now() + PENDING_MS,

@@ -395,6 +395,18 @@ function deferred(serverModel) {
   return h;
 }
 
+test('a failed High after a ± still in its pause goes back to what was sent, not the cancelled target', async () => {
+  const h = deferred({ heat: 'thermo:20' });
+  h.card.act('temp', 1);
+  assert.equal(h.card.model().heat, 'thermo:21');
+  h.card.act('heat', 'high'); // within 0.7 s: the 21 is never sent
+  assert.deepEqual(h.sent, [['heat', 'high']]);
+  await h.reject(0, 'High failed');
+  assert.equal(h.card.model().heat, 'thermo:20');
+  h.advance(1000);
+  assert.deepEqual(h.sent, [['heat', 'high']]);
+});
+
 test('a failed High brings back the Low still in flight, not Off (1.2.0b8)', async () => {
   const h = deferred({ heat: 'off' });
   h.card.act('heat', 'low');
