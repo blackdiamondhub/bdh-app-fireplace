@@ -201,6 +201,35 @@ test('thermostat stops at 18 and 27', () => {
   assert.equal(bottom.card.model().setpoint, 18);
 });
 
+test('flame Off during a ± pause: the queued target is dropped, so heat stays off', () => {
+  // Review of 1.3.0b1: + then flame Off within 0.7 s sent power=false, then the target,
+  // and the server powered the fireplace back on for it.
+  const h = harness({ heat: 'thermo:21' });
+  h.card.act('temp', 1);
+  assert.equal(h.card.model().setpoint, 22);
+  h.advance(300);
+  h.card.act('power');
+  h.advance(2000);
+  assert.deepEqual(h.sent, [['power', false]]);
+  const m = h.card.model();
+  assert.deepEqual([m.power, m.heat], [false, 'off']);
+  // A queued slider or colour would light it again too.
+  const g = harness();
+  g.card.act('ember_bri', 2);
+  g.card.act('top_rgb', [0, 200, 255]);
+  g.card.act('power');
+  g.advance(2000);
+  assert.deepEqual(g.sent, [['power', false]]);
+  // The fireplace was off and + lit it here only: Off goes back to off, nothing else is sent.
+  const off = harness({ power: false, heat: 'off' });
+  off.card.act('temp', 1);
+  assert.equal(off.card.model().power, true);
+  off.card.act('power');
+  off.advance(2000);
+  assert.deepEqual(off.sent, [['power', false]]);
+  assert.equal(off.card.model().power, false);
+});
+
 test('a level tapped during a ± pause wins: the debounced target is not sent', () => {
   const h = harness({ heat: 'thermo:21' });
   h.card.act('temp', 1);

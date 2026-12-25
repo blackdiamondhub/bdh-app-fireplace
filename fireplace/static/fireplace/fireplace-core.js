@@ -200,6 +200,14 @@
       const m = this.model();
       switch (action) {
         case "power":
+          if (m.power) {
+            // Flame off: drop every change still waiting for its pause (a ± target, a slider,
+            // a colour) and what it shows. Sent after the Off, the server would light the
+            // fireplace again for it (a thermostat target turns heat on, so power on).
+            for (const t of Object.values(this._timers)) this._clearTimeout(t);
+            this._timers = {};
+            for (const [k, p] of Object.entries(this._pending)) if (p.req == null) delete this._pending[k];
+          }
           this._optimistic("power", !m.power);
           if (m.power && this.panel !== "heat") this.panel = null; // Heat stays open: it says how to get heat back
           this._call("power", !m.power, ["power"]);
