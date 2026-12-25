@@ -1,7 +1,9 @@
+import asyncio
 import dataclasses
 import json
 import pathlib
 import re
+import threading
 from unittest.mock import patch
 
 from django.test import Client, SimpleTestCase, TestCase
@@ -58,12 +60,18 @@ class FakeFireplace:
         self.calls = []
         self.lag = False  # writes don't show up in reads yet
         self.refresh_error = None
+        # async hook(event, value): after a write lands ("set_heater", 1) and after a read
+        # ("refresh", the snapshot) but before it's returned. Lets tests overlap requests.
+        self.hook = None
 
     async def refresh(self):
         if self.refresh_error:
             raise self.refresh_error
-        self.state = dataclasses.replace(self.cloud)
-        return self.state
+        snap = dataclasses.replace(self.cloud)
+        if self.hook:
+            await self.hook("refresh", snap)
+        self.state = snap
+        return snap
 
     def __getattr__(self, name):
         if name not in SETTERS:
@@ -73,6 +81,8 @@ class FakeFireplace:
             self.calls.append((name, value))
             if not self.lag:
                 setattr(self.cloud, SETTERS[name], value)
+            if self.hook:
+                await self.hook(name, value)
         return setter
 
 
@@ -1364,3 +1374,87 @@ class OutsideChangeTests(Fresh, SimpleTestCase):
         self.assertEqual(self.poll(1)["heater"], 2)
         self.dev.cloud["heater"][1] = 2
         self.assertEqual(self.poll(1)["heater"], 2)
+
+class OverlapTests(Fresh, SimpleTestCase):
+    """Requests and polls that overlap on the cloud loop: a reply or a read that is older
+    never replaces a newer one, whatever order they finish in."""
+
+    def setUp(self):
+        super().setUp()
+        service.state(max_age=0)
+
+    def background(self, fn, *args):
+        out = {}
+
+        def go():
+            try:
+                out["value"] = fn(*args)
+            except BaseException as exc:  # noqa: BLE001
+                out["error"] = exc
+        t = threading.Thread(target=go, daemon=True)
+        t.start()
+        self.addCleanup(t.join, 10)
+        return t, out
+
+    def hold(self, event, when):
+        """Hold the first ``event`` (``"refresh"`` or a setter) for which ``when(value)``;
+        returns (held, release)."""
+        held, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        async def hook(name, value):
+            if name == event and not held.is_set() and when(value):
+                held.set()
+                await asyncio.to_thread(release.wait, 10)
+        self.living.hook = hook
+        return held, release
+
+    def heater(self, poll=False):
+        if poll:
+            service.state(max_age=0)
+        return self.fp()["model"]["heater"]
+
+    def test_a_late_low_reply_never_hides_a_confirmed_high(self):
+        held, release = self.hold("refresh", lambda s: s.heater == 1)
+        t, low = self.background(service.act, LIVING, "heater", 1)
+        self.assertTrue(held.wait(10))  # Low landed; its read (still Low) is held
+        self.assertEqual(service.act(LIVING, "heater", 2)["model"]["heater"], 2)  # High lands, is read
+        release.set()
+        t.join(10)
+        self.assertEqual(low["value"]["model"]["heater"], 2)
+        self.assertEqual(self.heater(), 2)
+        self.tick(1)
+        self.assertEqual(self.heater(poll=True), 2)
+        self.tick(service.PENDING_S + 1)
+        self.assertEqual(self.heater(poll=True), 2)
+
+    def test_a_poll_that_read_before_a_write_never_overwrites_it(self):
+        held, release = self.hold("refresh", lambda s: s.heater == 0)
+        self.tick(service.FAST_POLL)
+        t, polled = self.background(service.poll)
+        self.assertTrue(held.wait(10))  # the poll read the heater off
+        self.assertEqual(service.act(LIVING, "heater", 1)["model"]["heater"], 1)
+        release.set()
+        t.join(10)
+        self.assertNotIn("error", polled)
+        self.tick(service.PENDING_S + 1)  # the write's grace is over, and no poll since
+        self.assertEqual(self.heater(), 1)
+
+    def test_another_screen_sees_a_write_in_flight(self):
+        held, release = self.hold("set_heater", lambda v: v == 1)
+        self.living.lag = True
+        t, _ = self.background(service.act, LIVING, "heater", 1)
+        self.assertTrue(held.wait(10))
+        self.tick(1)
+        self.assertEqual(self.heater(poll=True), 1)
+        release.set()
+        t.join(10)
+        self.assertEqual(self.heater(poll=True), 1)
+
+    def test_a_failed_write_clears_only_its_own_value(self):
+        async def boom(value):
+            raise OSError("cloud said no")
+        self.living.set_flame_speed = boom
+        with self.assertRaises(cloud.CloudError):
+            service.act(LIVING, "flame_speed", 5)
+        self.assertEqual(self.fp()["model"]["flame_speed"], 3)
