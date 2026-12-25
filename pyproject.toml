@@ -4,14 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bdh-app-fireplace"
-version = "1.2.0b7"
+version = "1.2.0b8"
 description = "Black Diamond Hub app: Napoleon fireplaces through the Napoleon cloud (pynapoleon)"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
 dependencies = [
     "bdh-sdk>=0.57,<1",
-    "pynapoleon>=0.0.6",
+    "pynapoleon==0.0.6",  # 0.0.7 changes the thermostat encoding (1.3.0)
     "aiohttp>=3.9",
 ]
 

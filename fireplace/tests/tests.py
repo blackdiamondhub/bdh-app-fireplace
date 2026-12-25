@@ -37,6 +37,8 @@ SETTERS = {
     "set_top_light_cycling": "top_light_cycling",
     "apply_favourite": "current_favourite",
 }
+#: Manual heater modes (Fan only / High heater=1/2, Low eco_mode, Boost boost_mode): exclusive.
+HEAT_FIELDS = frozenset({"heater", "eco_mode", "boost_mode"})
 
 
 def lit_state(**kw):
@@ -81,6 +83,11 @@ class FakeFireplace:
             self.calls.append((name, value))
             if not self.lag:
                 setattr(self.cloud, SETTERS[name], value)
+                field = SETTERS[name]
+                if field in HEAT_FIELDS and value:
+                    # The fireplace keeps one heater mode: turning one on turns the others off.
+                    for other in HEAT_FIELDS - {field}:
+                        setattr(self.cloud, other, 0 if other == "heater" else False)
             if self.hook:
                 await self.hook(name, value)
         return setter
@@ -252,6 +259,22 @@ class StateTests(Fresh, SimpleTestCase):
         self.assertEqual((m["power"], m["heater"], m["ember_on"], m["ember_bri"], m["top_on"]),
                          (False, 0, False, 0, False))
 
+    def test_heater_mode_comes_from_the_reported_properties(self):
+        """Fan only heater=1, Low eco_mode, High heater=2, Boost boost_mode (recorded live). If the
+        fireplace reports more than one for a moment, Boost wins, then Low, High, Fan only."""
+        cases = [
+            ({}, "off", 0), ({"heater": 1}, "fan", 0), ({"eco_mode": True}, "low", 1),
+            ({"heater": 2}, "high", 2), ({"boost_mode": True}, "boost", 0),
+            ({"boost_mode": True, "eco_mode": True, "heater": 2}, "boost", 0),
+            ({"eco_mode": True, "heater": 2}, "low", 1), ({"eco_mode": True, "heater": 1}, "low", 1),
+            ({"heater": 2, "power": False}, "off", 0),
+        ]
+        for fields, heat, heater in cases:
+            with self.subTest(**fields):
+                m = service.model(lit_state(**fields))
+                self.assertEqual((m["heat"], m["heater"], m["eco"], m["boost"]),
+                                 (heat, heater, heat == "low", heat == "boost"))
+
     def test_unknown_favourite_and_missing_values(self):
         m = service.model(FireplaceState(power=True, current_favourite="custom3"))
         self.assertIsNone(m["favourite"])
@@ -300,6 +323,9 @@ class ActionTests(Fresh, SimpleTestCase):
     def test_every_action_calls_pynapoleon(self):
         cases = [
             ("heater", 2, [("set_heater", 2)]),
+            # Low is eco_mode, never heater=1 (that's Fan only: bdh-app-fireplace#10).
+            ("heater", 1, [("set_eco_mode", True)]),
+            ("heater", 0, [("set_eco_mode", False)]),
             ("temp", 23, [("set_setpoint_c", 23)]),
             ("flame_speed", 5, [("set_flame_speed", 5)]),
             ("orange", 0, [("set_orange_flame", 0)]),
@@ -312,6 +338,8 @@ class ActionTests(Fresh, SimpleTestCase):
             ("top_on", True, [("set_top_light_rgb", (255, 255, 255))]),
             ("eco", True, [("set_eco_mode", True)]),
             ("boost", True, [("set_boost_mode", True)]),
+            ("eco", False, []),  # Boost is showing, not Low
+            ("heater", 0, [("set_boost_mode", False)]),
             ("ember_cycle", True, [("set_ember_bed_cycling", True)]),
             ("top_cycle", True, [("set_top_light_cycling", True)]),
             ("favourite", "summerday", [("apply_favourite", "summerday")]),
@@ -332,7 +360,7 @@ class ActionTests(Fresh, SimpleTestCase):
         self.assertEqual(self.act("top_on", False), [])
 
     def test_turning_something_on_powers_the_fireplace_first(self):
-        self.assertEqual(self.act("heater", 1, self.den), [("set_power", True), ("set_heater", 1)])
+        self.assertEqual(self.act("heater", 1, self.den), [("set_power", True), ("set_eco_mode", True)])
         self.den.cloud.power = False
         self.tick(service.PENDING_S + 1)
         service.state(max_age=0)
@@ -347,7 +375,7 @@ class ActionTests(Fresh, SimpleTestCase):
                          [("set_ember_bed_rgb", (1, 2, 3)), ("set_ember_bed_brightness", service.EMBER_MAX)])
 
     def test_settings_need_the_fireplace_on(self):
-        for action, value in (("temp", 22), ("flame_speed", 4), ("eco", True), ("ember_cycle", True)):
+        for action, value in (("temp", 22), ("flame_speed", 4), ("ember_cycle", True)):
             with self.subTest(action=action):
                 with self.assertRaises(service.IsOff):
                     service.act(DEN, action, value)
@@ -437,7 +465,7 @@ class LookTests(Fresh, SimpleTestCase):
 
     def test_applying_sets_only_what_differs_and_never_the_heater(self):
         service.save_look(LIVING, "Cozy")
-        self.living.cloud = lit_state(heater=1, setpoint_c=19, flame_speed=5, ember_bed_cycling=True)
+        self.living.cloud = lit_state(heater=2, setpoint_c=19, flame_speed=5, ember_bed_cycling=True)
         self.tick(service.PENDING_S + 1)
         service.state(max_age=0)
         self.assertEqual(self.apply("Cozy"), [
@@ -445,7 +473,7 @@ class LookTests(Fresh, SimpleTestCase):
             ("set_ember_bed_rgb", (0, 200, 255)), ("set_ember_bed_brightness", 2),
             ("set_top_light_cycling", True), ("set_top_light_rgb", (255, 0, 128))])
         m = self.fp()["model"]
-        self.assertEqual((m["heater"], m["setpoint"], m["orange"], m["top_rgb"]), (1, 19, 4, [255, 0, 128]))
+        self.assertEqual((m["heater"], m["setpoint"], m["orange"], m["top_rgb"]), (2, 19, 4, [255, 0, 128]))
         self.assertEqual(self.apply("Cozy"), [])  # already showing: no cloud calls
 
     def test_applying_to_an_off_fireplace_turns_it_on_first(self):
@@ -915,14 +943,17 @@ class AssistantTests(Fresh, TestCase):
         self.assertEqual((self.living.calls, self.den.calls), ([("set_power", False)], []))
 
     def test_set_heat(self):
-        self.assertEqual(self.ok("set_heat", {"fireplace": "Living Room", "heater": "high", "temperature": 22,
-                                              "boost": True}),
-                         "The Living Room fireplace: heater high, set to 22°C, boost on.")
-        self.assertEqual(self.living.calls, [("set_heater", 2), ("set_setpoint_c", 22), ("set_boost_mode", True)])
+        self.assertEqual(self.ok("set_heat", {"fireplace": "Living Room", "heater": "high", "temperature": 22}),
+                         "The Living Room fireplace: heater high, set to 22°C.")
+        self.assertEqual(self.living.calls, [("set_heater", 2), ("set_setpoint_c", 22)])
+        self.assertEqual(self.ok("set_heat", {"fireplace": "Living Room", "boost": True}),
+                         "The Living Room fireplace: heater boost, set to 22°C.")
+        self.assertEqual(self.living.calls, [("set_boost_mode", True)])
         # Low/high heat turns an off fireplace on; a temperature alone needs it on.
+        # Low is eco_mode=1; heater=1 is Fan only (bdh-app-fireplace#10).
         self.assertEqual(self.ok("set_heat", {"fireplace": "Den", "heater": "low"}),
                          "The Den fireplace: heater low, set to 21°C.")
-        self.assertEqual(self.den.calls, [("set_power", True), ("set_heater", 1)])
+        self.assertEqual(self.den.calls, [("set_power", True), ("set_eco_mode", True)])
         self.ok("set_power", {"on": False, "fireplace": "Den"})
         self.assertEqual(self.error("set_heat", {"fireplace": "Den", "temperature": 20}),
                          "The Den fireplace is off; turn it on first.")
@@ -1226,16 +1257,16 @@ RAW = {  # wire name -> (base_type, raw value); decodes to a lit Living Room
 
 # (wire name, raw value set outside BDH, model key, what the page must show)
 OUTSIDE_CHANGES = [
-    ("heater", 1, "heater", 1),
-    ("heater", 2, "heater", 2),
+    ("heater", 1, "heat", "fan"),
+    ("heater", 2, "heat", "high"),
     ("set_temperature", 1, "setpoint", 19),
     ("set_temperature", 5, "setpoint", 23),
     ("power_on_off", 0, "power", False),
     ("flame_speed", 5, "flame_speed", 5),
     ("orange_flame", 1, "orange", 4),
     ("yellow_flame", 5, "yellow", 0),
-    ("eco_mode", 1, "eco", True),
-    ("boost_mode", 1, "boost", True),
+    ("eco_mode", 1, "heat", "low"),
+    ("boost_mode", 1, "heat", "boost"),
     ("ember_bed_red", 7, "ember_rgb", [7, 90, 30]),
     ("ember_bed_brightness", 1, "ember_bri", 1),
     ("ember_bed_cycling", 1, "ember_cycle", True),
@@ -1255,11 +1286,14 @@ class RawDevice(AylaDevice):
         self.lag = False  # BDH's writes haven't reached the cloud yet
 
     def exclude(self, name):
-        """What the fireplace does after a write (seen at Sun Peaks on 2026-12-24): manual heat
-        and the thermostat exclude each other, so turning one on clears the other."""
-        other = {"heater": "set_temperature", "set_temperature": "heater"}.get(name)
-        if other and self.cloud[name][1]:
-            self.cloud[other][1] = 0
+        """What the fireplace does after a write (recorded live, bdh-app-fireplace#10): one heater
+        mode at a time. Turning on Fan only / High (heater), Low (eco_mode), Boost (boost_mode) or the
+        thermostat (set_temperature) turns the others off."""
+        modes = ("heater", "eco_mode", "boost_mode", "set_temperature")
+        if name in modes and self.cloud[name][1]:
+            for other in modes:
+                if other != name:
+                    self.cloud[other][1] = 0
 
     async def async_update(self, property_list=None):
         return self._do_update(property_list is None, [
@@ -1301,8 +1335,13 @@ class RawClient(FakeClient):
 
 # action, value, wire, raw set outside BDH while the write is pending, model key, what must show
 PENDING_CASES = [
-    ("heater", 1, "heater", 2, "heater", 2),
-    ("heater", 2, "heater", 1, "heater", 1),
+    ("heater", 1, "heater", 2, "heat", "high"),
+    # Review of 1.2.0b8: Fan only and Boost set elsewhere during a pending Low aren't "Off".
+    ("heater", 1, "heater", 1, "heat", "fan"),
+    ("heater", 1, "boost_mode", 1, "heat", "boost"),
+    ("heater", 2, "eco_mode", 1, "heat", "low"),
+    ("eco", True, "heater", 1, "heat", "fan"),
+    ("boost", True, "heater", 2, "heat", "high"),
     ("temp", 22, "set_temperature", 1, "setpoint", 19),
     ("flame_speed", 5, "flame_speed", 1, "flame_speed", 1),
     ("orange", 4, "orange_flame", 4, "orange", 1),
@@ -1374,30 +1413,37 @@ class OutsideChangeTests(Fresh, SimpleTestCase):
         BDH then set Low, which cleared the setpoint, and Off. Setpoint and manual heater are
         separate fields and each must show what the cloud says."""
         def shown(m):
-            return m["setpoint"], m["heater"]
+            return m["setpoint"], m["heat"]
 
-        self.assertEqual(shown(self.fp()["model"]), (21, 0))
+        self.assertEqual(shown(self.fp()["model"]), (21, "off"))
         # The Napoleon app: thermostat on at 19 °C. Manual heat stays off.
         self.dev.cloud["set_temperature"][1] = 1
         self.dev.exclude("set_temperature")
         self.assertEqual(self.dev.cloud["heater"][1], 0)
-        self.assertEqual(shown(self.poll()), (19, 0))
-        # BDH Low: manual heat on; the fireplace clears the setpoint (raw 0 decodes as 18 °C today).
-        self.assertEqual(shown(service.act(LIVING, "heater", 1)["model"]), (18, 1))
-        self.assertEqual((self.dev.cloud["set_temperature"][1], self.dev.cloud["heater"][1]), (0, 1))
-        self.assertEqual(shown(self.poll()), (18, 1))
+        self.assertEqual(shown(self.poll()), (19, "off"))
+        # BDH Low (eco_mode): manual heat on; the fireplace clears the setpoint (raw 0 decodes as 18 °C
+        # with pynapoleon 0.0.6).
+        self.assertEqual(shown(service.act(LIVING, "heater", 1)["model"]), (18, "low"))
+        self.assertEqual({w: self.dev.cloud[w][1] for w in ("set_temperature", "heater", "eco_mode")},
+                         {"set_temperature": 0, "heater": 0, "eco_mode": 1})
+        self.assertEqual(shown(self.poll()), (18, "low"))
         # BDH Off.
-        self.assertEqual(shown(service.act(LIVING, "heater", 0)["model"]), (18, 0))
-        self.assertEqual((self.dev.cloud["set_temperature"][1], self.dev.cloud["heater"][1]), (0, 0))
-        self.assertEqual(shown(self.poll()), (18, 0))
+        self.assertEqual(shown(service.act(LIVING, "heater", 0)["model"]), (18, "off"))
+        self.assertEqual({w: self.dev.cloud[w][1] for w in ("set_temperature", "heater", "eco_mode")},
+                         {"set_temperature": 0, "heater": 0, "eco_mode": 0})
+        self.assertEqual(shown(self.poll()), (18, "off"))
 
     def test_heater_turned_on_in_the_napoleon_app_shows_then_bdh_turns_it_off(self):
-        self.assertEqual(self.fp()["model"]["heater"], 0)
-        self.dev.cloud["heater"][1] = 1
-        self.assertEqual(self.poll()["heater"], 1)
-        self.assertEqual(service.act(LIVING, "heater", 0)["model"]["heater"], 0)
-        self.assertEqual(self.dev.cloud["heater"][1], 0)
-        self.assertEqual(self.poll()["heater"], 0)
+        self.assertEqual(self.fp()["model"]["heat"], "off")
+        for wire, raw, heat in (("heater", 1, "fan"), ("heater", 2, "high"), ("eco_mode", 1, "low"),
+                                ("boost_mode", 1, "boost")):
+            with self.subTest(wire=wire, raw=raw):
+                self.dev.cloud[wire][1] = raw
+                self.dev.exclude(wire)
+                self.assertEqual(self.poll()["heat"], heat)
+                self.assertEqual(service.act(LIVING, "heater", 0)["model"]["heat"], "off")
+                self.assertEqual(self.dev.cloud[wire][1], 0)  # Off is that mode's property back to 0
+                self.assertEqual(self.poll()["heat"], "off")
 
     def test_a_pending_write_never_hides_a_newer_cloud_value(self):
         for action, value, wire, raw, key, shown in PENDING_CASES:
@@ -1445,11 +1491,27 @@ class OutsideChangeTests(Fresh, SimpleTestCase):
         self.dev.lag = True
         service.act(LIVING, "heater", 1)
         service.act(LIVING, "heater", 2)
-        self.assertEqual(self.poll(1)["heater"], 2)  # cloud still 0
-        self.dev.cloud["heater"][1] = 1  # Low landed, High not yet
-        self.assertEqual(self.poll(1)["heater"], 2)
+        self.assertEqual(self.poll(1)["heat"], "high")  # cloud still off
+        self.dev.cloud["eco_mode"][1] = 1  # Low landed, High not yet
+        self.assertEqual(self.poll(1)["heat"], "high")
         self.dev.cloud["heater"][1] = 2
-        self.assertEqual(self.poll(1)["heater"], 2)
+        self.dev.exclude("heater")
+        self.assertEqual(self.poll(1)["heat"], "high")
+
+    def test_high_from_low_while_the_fireplace_still_reports_low(self):
+        """For a moment after High, the fireplace can report heater=2 *and* eco_mode=1 (it turns Eco
+        off itself a second later). That reads as Low, a value from before the write, so it doesn't
+        undo High."""
+        self.dev.cloud["eco_mode"][1] = 1
+        self.assertEqual(self.poll()["heat"], "low")
+        self.dev.lag = True
+        self.assertEqual(service.act(LIVING, "heater", 2)["model"]["heat"], "high")
+        self.dev.cloud["heater"][1] = 2  # landed; Eco not turned off yet
+        self.assertEqual(self.poll(1)["heat"], "high")
+        self.dev.exclude("heater")
+        self.assertEqual(self.poll(1)["heat"], "high")
+        self.dev.lag = False
+        self.assertEqual(self.poll(service.PENDING_S + 1)["heat"], "high")
 
 class OverlapTests(Fresh, SimpleTestCase):
     """Requests and polls that overlap on the cloud loop: a reply or a read that is older
@@ -1491,7 +1553,7 @@ class OverlapTests(Fresh, SimpleTestCase):
         return self.fp()["model"]["heater"]
 
     def test_a_late_low_reply_never_hides_a_confirmed_high(self):
-        held, release = self.hold("refresh", lambda s: s.heater == 1)
+        held, release = self.hold("refresh", lambda s: s.eco_mode)
         t, low = self.background(service.act, LIVING, "heater", 1)
         self.assertTrue(held.wait(10))  # Low landed; its read (still Low) is held
         self.assertEqual(service.act(LIVING, "heater", 2)["model"]["heater"], 2)  # High lands, is read
@@ -1517,7 +1579,7 @@ class OverlapTests(Fresh, SimpleTestCase):
         self.assertEqual(self.heater(), 1)
 
     def test_another_screen_sees_a_write_in_flight(self):
-        held, release = self.hold("set_heater", lambda v: v == 1)
+        held, release = self.hold("set_eco_mode", lambda v: v is True)
         self.living.lag = True
         t, _ = self.background(service.act, LIVING, "heater", 1)
         self.assertTrue(held.wait(10))
@@ -1537,8 +1599,9 @@ class OverlapTests(Fresh, SimpleTestCase):
 
     def test_a_reply_reporting_another_value_shows_it(self):
         async def high_elsewhere(name, value):
-            if name == "set_heater":
-                self.living.cloud.heater = 2  # High in the Napoleon app, just after our Low
+            if name == "set_eco_mode":
+                # High in the Napoleon app, just after our Low: the fireplace turns Eco off.
+                self.living.cloud.heater, self.living.cloud.eco_mode = 2, False
         self.living.hook = high_elsewhere
         self.assertEqual(service.act(LIVING, "heater", 1)["model"]["heater"], 2)
         self.assertEqual(self.heater(), 2)
